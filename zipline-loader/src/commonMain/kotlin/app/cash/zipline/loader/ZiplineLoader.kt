@@ -15,7 +15,9 @@
  */
 package app.cash.zipline.loader
 
+import app.cash.zipline.EngineApi
 import app.cash.zipline.EventListener
+import app.cash.zipline.QuickJsRuntime
 import app.cash.zipline.Zipline
 import app.cash.zipline.ZiplineManifest
 import app.cash.zipline.loader.internal.fetcher.FsCachingFetcher
@@ -71,7 +73,7 @@ import okio.Path
  * In applications where multiple [Zipline] instances are used, but the instances all share a cache,
  * there should be N + 1 dispatchers: one for the cache plus another for each application.
  */
-class ZiplineLoader internal constructor(
+class ZiplineLoader @OptIn(EngineApi::class) internal constructor(
   private val dispatcher: CoroutineDispatcher,
   private val manifestVerifier: ManifestVerifier,
   private val httpFetcher: HttpFetcher,
@@ -81,7 +83,9 @@ class ZiplineLoader internal constructor(
   private val embeddedFileSystem: FileSystem?,
   private val cache: ZiplineCache?,
   private val cacheDispatcher: CoroutineDispatcher?,
+  private val quickJsRuntime: QuickJsRuntime? = null,
 ) {
+  @OptIn(EngineApi::class)
   constructor(
     dispatcher: CoroutineDispatcher,
     manifestVerifier: ManifestVerifier,
@@ -98,6 +102,7 @@ class ZiplineLoader internal constructor(
     embeddedFileSystem = null,
     cache = null,
     cacheDispatcher = null,
+    quickJsRuntime = null,
   )
 
   @Deprecated(
@@ -140,12 +145,28 @@ class ZiplineLoader internal constructor(
     eventListenerFactory = eventListenerFactory,
   )
 
+  /**
+   * Returns a copy of this loader that creates each loaded [Zipline] instance as an isolated
+   * context inside [runtime] instead of allocating a dedicated QuickJS runtime per load.
+   *
+   * Callers must ensure all operations on [runtime] and every [Zipline] loaded from this loader
+   * stay confined to a single thread (e.g. a single-threaded [dispatcher]).
+   */
+  @EngineApi
+  fun withSharedRuntime(
+    runtime: QuickJsRuntime,
+  ): ZiplineLoader = copy(
+    quickJsRuntime = runtime,
+  )
+
+  @OptIn(EngineApi::class)
   private fun copy(
     embeddedDir: Path? = this.embeddedDir,
     embeddedFileSystem: FileSystem? = this.embeddedFileSystem,
     cache: ZiplineCache? = this.cache,
     cacheDispatcher: CoroutineDispatcher? = this.cacheDispatcher,
     eventListenerFactory: EventListener.Factory = this.eventListenerFactory,
+    quickJsRuntime: QuickJsRuntime? = this.quickJsRuntime,
   ): ZiplineLoader {
     return ZiplineLoader(
       dispatcher = dispatcher,
@@ -157,7 +178,12 @@ class ZiplineLoader internal constructor(
       embeddedFileSystem = embeddedFileSystem,
       cache = cache,
       cacheDispatcher = cacheDispatcher,
-    )
+      quickJsRuntime = quickJsRuntime,
+    ).also {
+      if (concurrentDownloads != 3) {
+        it.concurrentDownloads = concurrentDownloads
+      }
+    }
   }
 
   private var concurrentDownloadsSemaphore = Semaphore(3)
@@ -500,6 +526,7 @@ class ZiplineLoader internal constructor(
    * After identifying a manifest to load this fetches all the code, loads it into a JS runtime,
    * and runs both the user's initializer and the manifest's specified main function.
    */
+  @OptIn(EngineApi::class)
   @Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER") // Access :zipline internals.
   internal suspend fun loadFromManifest(
     applicationName: String,
@@ -509,7 +536,11 @@ class ZiplineLoader internal constructor(
     nowEpochMs: Long,
     initializer: suspend (Zipline) -> Unit,
   ): Zipline {
-    val zipline = Zipline.create(dispatcher, serializersModule, eventListener)
+    val zipline = if (quickJsRuntime != null) {
+      Zipline.create(quickJsRuntime, dispatcher, serializersModule, eventListener)
+    } else {
+      Zipline.create(dispatcher, serializersModule, eventListener)
+    }
     try {
       receive(
         ZiplineLoadReceiver(zipline, eventListener),

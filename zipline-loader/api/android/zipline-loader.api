@@ -138,6 +138,10 @@ public abstract class app/cash/zipline/loader/ZiplineHttpClient {
 }
 
 public final class app/cash/zipline/loader/ZiplineLoader {
+	public static final field MODULE_COMPRESSIONS_METADATA_KEY Ljava/lang/String;
+	public static final field MODULE_COMPRESSION_BROTLI Ljava/lang/String;
+	public static final field MODULE_COMPRESSION_GZIP Ljava/lang/String;
+	public static final field MODULE_COMPRESSION_METADATA_KEY Ljava/lang/String;
 	public fun <init> (Lkotlinx/coroutines/CoroutineDispatcher;Lapp/cash/zipline/loader/ManifestVerifier;Lapp/cash/zipline/loader/ZiplineHttpClient;Lapp/cash/zipline/EventListener;Lkotlin/jvm/functions/Function0;)V
 	public synthetic fun <init> (Lkotlinx/coroutines/CoroutineDispatcher;Lapp/cash/zipline/loader/ManifestVerifier;Lapp/cash/zipline/loader/ZiplineHttpClient;Lapp/cash/zipline/EventListener;Lkotlin/jvm/functions/Function0;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun download (Ljava/lang/String;Lokio/FileSystem;Lokio/Path;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -162,5 +166,6 @@ public final class app/cash/zipline/loader/ZiplineLoader {
 	public final fun withEmbedded (Lokio/FileSystem;Lokio/Path;)Lapp/cash/zipline/loader/ZiplineLoader;
 	public final synthetic fun withEmbedded (Lokio/Path;Lokio/FileSystem;)Lapp/cash/zipline/loader/ZiplineLoader;
 	public final fun withEventListenerFactory (Lapp/cash/zipline/EventListener$Factory;)Lapp/cash/zipline/loader/ZiplineLoader;
+	public final fun withSharedRuntime (Lapp/cash/zipline/QuickJsRuntime;)Lapp/cash/zipline/loader/ZiplineLoader;
 }
 
