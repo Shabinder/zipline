@@ -124,14 +124,17 @@ public final class app/cash/zipline/MemoryUsage {
 
 public final class app/cash/zipline/QuickJs : java/io/Closeable, java/lang/AutoCloseable {
 	public static final field Companion Lapp/cash/zipline/QuickJs$Companion;
-	public synthetic fun <init> (JLkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (JJJJLkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun close ()V
 	public final fun compile (Ljava/lang/String;Ljava/lang/String;)[B
+	public final fun computeMemoryUsage ()Lapp/cash/zipline/MemoryUsage;
 	public static final fun create ()Lapp/cash/zipline/QuickJs;
 	public static final fun createContext ()J
+	public static final fun createSharedRuntime ()Lapp/cash/zipline/QuickJsRuntime;
 	public final fun evaluate (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;
 	public static synthetic fun evaluate$default (Lapp/cash/zipline/QuickJs;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun execute ([B)Ljava/lang/Object;
+	public final fun executePendingJobs ()I
 	public final fun gc ()V
 	public final fun getGcThreshold ()J
 	public final fun getInterruptHandler ()Lapp/cash/zipline/InterruptHandler;
@@ -147,6 +150,7 @@ public final class app/cash/zipline/QuickJs : java/io/Closeable, java/lang/AutoC
 public final class app/cash/zipline/QuickJs$Companion {
 	public final fun create ()Lapp/cash/zipline/QuickJs;
 	public final fun createContext ()J
+	public final fun createSharedRuntime ()Lapp/cash/zipline/QuickJsRuntime;
 	public final fun getVersion ()Ljava/lang/String;
 }
 
@@ -155,6 +159,28 @@ public final class app/cash/zipline/QuickJsException : java/lang/RuntimeExceptio
 	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
 	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public static final synthetic fun addJavaScriptStack (Ljava/lang/Throwable;Ljava/lang/String;)V
+}
+
+public final class app/cash/zipline/QuickJsRuntime : java/io/Closeable, java/lang/AutoCloseable {
+	public static final field Companion Lapp/cash/zipline/QuickJsRuntime$Companion;
+	public synthetic fun <init> (JLkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun close ()V
+	public final fun computeMemoryUsage ()Lapp/cash/zipline/MemoryUsage;
+	public static final fun create ()Lapp/cash/zipline/QuickJsRuntime;
+	public final fun executePendingJobs ()I
+	public final fun gc ()V
+	public final fun getGcThreshold ()J
+	public final fun getMaxStackSize ()J
+	public final fun getMemoryLimit ()J
+	public final fun getMemoryUsage ()Lapp/cash/zipline/MemoryUsage;
+	public final fun newContext ()Lapp/cash/zipline/QuickJs;
+	public final fun setGcThreshold (J)V
+	public final fun setMaxStackSize (J)V
+	public final fun setMemoryLimit (J)V
+}
+
+public final class app/cash/zipline/QuickJsRuntime$Companion {
+	public final fun create ()Lapp/cash/zipline/QuickJsRuntime;
 }
 
 public final class app/cash/zipline/SerializersKt {
@@ -183,7 +209,9 @@ public final class app/cash/zipline/Zipline : java/lang/AutoCloseable {
 }
 
 public final class app/cash/zipline/Zipline$Companion {
+	public final fun create (Lapp/cash/zipline/QuickJsRuntime;Lkotlinx/coroutines/CoroutineDispatcher;Lkotlinx/serialization/modules/SerializersModule;Lapp/cash/zipline/EventListener;)Lapp/cash/zipline/Zipline;
 	public final fun create (Lkotlinx/coroutines/CoroutineDispatcher;Lkotlinx/serialization/modules/SerializersModule;Lapp/cash/zipline/EventListener;)Lapp/cash/zipline/Zipline;
+	public static synthetic fun create$default (Lapp/cash/zipline/Zipline$Companion;Lapp/cash/zipline/QuickJsRuntime;Lkotlinx/coroutines/CoroutineDispatcher;Lkotlinx/serialization/modules/SerializersModule;Lapp/cash/zipline/EventListener;ILjava/lang/Object;)Lapp/cash/zipline/Zipline;
 	public static synthetic fun create$default (Lapp/cash/zipline/Zipline$Companion;Lkotlinx/coroutines/CoroutineDispatcher;Lkotlinx/serialization/modules/SerializersModule;Lapp/cash/zipline/EventListener;ILjava/lang/Object;)Lapp/cash/zipline/Zipline;
 }
 
@@ -355,8 +383,9 @@ public final class app/cash/zipline/ZiplineServiceTypeKt {
 }
 
 public abstract interface class app/cash/zipline/internal/bridge/CallChannel {
-	public abstract fun call (Ljava/lang/String;)Ljava/lang/String;
+	public abstract fun call (Ljava/lang/String;[[B)Ljava/lang/String;
 	public abstract fun disconnect (Ljava/lang/String;)Z
+	public abstract fun takeResultBuffers ()[[B
 }
 
 public abstract interface class app/cash/zipline/internal/bridge/CancelCallback : app/cash/zipline/ZiplineService {

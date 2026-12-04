@@ -24,6 +24,12 @@ extern "C" {
 
 int installFinalizationRegistry(JSContext *jsContext, JSContext *jsContextForCompiling);
 
+/**
+ * Detaches the finalization registry from [jsContext] before JS_FreeContext() in a shared
+ * JSRuntime, preventing deferred GC finalizers from dereferencing a freed JSContext.
+ */
+void detachFinalizationRegistry(JSContext *jsContext);
+
 #ifdef __cplusplus
 } /* extern "C" { */
 #endif

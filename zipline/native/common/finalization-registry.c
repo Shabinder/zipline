@@ -27,65 +27,83 @@
 //
 // This mechanism uses a C function to create the finalizer and another to get called back during
 // garbage collection. The rest is implemented in regular JavaScript.
-//
-// The Finalizer object uses an integer ID to track which JavaScript function gets called back.
-// It might be simpler for the finalizer object to hold the function directly! Unfortunately that
-// function either gets collected before we can execute it (if it's a regular member of the
-// finalizer), or is considered a leak itself (if it's an opaque member).
 
-JSClassID finalizerClassId = 0;
+static JSClassID finalizerClassId = 0;
+static JSClassID finalizerStateClassId = 0;
+static const char *kFinalizerStateProp = "__app_cash_zipline_finalizer_state";
+
+typedef struct FinalizerContextState {
+  JSContext *jsContext;
+  int refCount;
+} FinalizerContextState;
 
 typedef struct FinalizerOpaque {
-  JSContext* jsContext;
+  FinalizerContextState *state;
   int id;
 } FinalizerOpaque;
 
-/*
- * This is invoked by QuickJS when an instance of our special Finalizer class is garbage collected.
- * It is equivalent to the following pseudocode.
- *
- * function jsFinalizerCollected(value) {
- *   const finalizerOpaque = value.magicOpaqueValue;
- *   globalThis.app_cash_zipline_enqueueFinalizer(finalizerOpaque.id);
- * }
- *
- * Note that `magicOpaqueValue` is not a regular property; it uses JS_GetOpaque to stash a value
- * on the object.
- */
-static void jsFinalizerCollected(JSRuntime* jsRuntime, JSValue val) {
-  FinalizerOpaque* finalizerOpaque = (FinalizerOpaque*)JS_GetOpaque(val, finalizerClassId);
-  JSContext* jsContext = finalizerOpaque->jsContext;
-  JSValue global = JS_GetGlobalObject(jsContext);
-
-  // Don't dereference the global object if QuickJS is shutting down.
-  if (JS_IsLiveObject(jsRuntime, global)) {
-    const JSAtom enqueueFinalizerName = JS_NewAtom(jsContext, "app_cash_zipline_enqueueFinalizer");
-
-    JSValueConst arguments[1];
-    arguments[0] = JS_NewInt32(jsContext, finalizerOpaque->id);
-
-    JS_Invoke(jsContext, global, enqueueFinalizerName, 1, arguments);
-
-    JS_SetOpaque(val, NULL);
-    JS_FreeValue(jsContext, arguments[0]);
-    JS_FreeAtom(jsContext, enqueueFinalizerName);
+static void releaseFinalizerContextState(FinalizerContextState *state) {
+  if (!state) return;
+  state->refCount--;
+  if (state->refCount <= 0) {
+    free(state);
   }
+}
 
-  free(finalizerOpaque);
-  JS_FreeValue(jsContext, global);
+static void jsFinalizerStateCollected(JSRuntime *jsRuntime, JSValue val) {
+  (void)jsRuntime;
+  FinalizerContextState *state =
+      (FinalizerContextState *)JS_GetOpaque(val, finalizerStateClassId);
+  if (state) {
+    JS_SetOpaque(val, NULL);
+    state->jsContext = NULL;
+    releaseFinalizerContextState(state);
+  }
 }
 
 /*
- * This creates an instance of our special 'Finalizer' class, that calls jsFinalizerCollected() when
- * it is garbage collected.
- *
- * function app_cash_zipline_newFinalizer(id) {
- *   const result = new Finalizer();
- *   result.magicOpaqueValue = FinalizerOpaque(id);
- *   return result;
- * }
+ * This is invoked by QuickJS when an instance of our special Finalizer class is garbage collected.
  */
-static JSValue jsNewFinalizer(JSContext* jsContext, JSValueConst this_val, int argc, JSValueConst* argv) {
+static void jsFinalizerCollected(JSRuntime *jsRuntime, JSValue val) {
+  FinalizerOpaque *finalizerOpaque = (FinalizerOpaque *)JS_GetOpaque(val, finalizerClassId);
+  if (!finalizerOpaque) return;
+  JS_SetOpaque(val, NULL);
+
+  FinalizerContextState *state = finalizerOpaque->state;
+  if (state && state->jsContext != NULL) {
+    JSContext *jsContext = state->jsContext;
+    JSValue global = JS_GetGlobalObject(jsContext);
+
+    // Don't dereference the global object if QuickJS is shutting down.
+    if (JS_IsLiveObject(jsRuntime, global)) {
+      const JSAtom enqueueFinalizerName = JS_NewAtom(jsContext, "app_cash_zipline_enqueueFinalizer");
+
+      JSValueConst arguments[1];
+      arguments[0] = JS_NewInt32(jsContext, finalizerOpaque->id);
+
+      JSValue ret = JS_Invoke(jsContext, global, enqueueFinalizerName, 1, arguments);
+      JS_FreeValue(jsContext, ret);
+      JS_FreeValue(jsContext, arguments[0]);
+      JS_FreeAtom(jsContext, enqueueFinalizerName);
+    }
+
+    JS_FreeValue(jsContext, global);
+  }
+
+  releaseFinalizerContextState(state);
+  free(finalizerOpaque);
+}
+
+static JSValue jsNewFinalizer(
+    JSContext *jsContext,
+    JSValueConst this_val,
+    int argc,
+    JSValueConst *argv,
+    int magic,
+    JSValue *func_data
+) {
+  (void)this_val;
+  (void)magic;
   if (argc != 1) {
     return JS_ThrowSyntaxError(jsContext, "Unexpected argument count");
   }
@@ -96,31 +114,44 @@ static JSValue jsNewFinalizer(JSContext* jsContext, JSValueConst this_val, int a
     return JS_ThrowSyntaxError(jsContext, "id is not an number");
   }
 
+  FinalizerContextState *state =
+      (FinalizerContextState *)JS_GetOpaque(func_data[0], finalizerStateClassId);
+  if (!state) {
+    return JS_ThrowInternalError(jsContext, "Finalizer state unavailable");
+  }
+
   JSValue result = JS_NewObjectClass(jsContext, finalizerClassId);
   if (JS_IsException(result)) {
     return result;
   }
 
-  FinalizerOpaque* finalizerOpaque = malloc(sizeof(FinalizerOpaque));
-  finalizerOpaque->jsContext = jsContext;
+  FinalizerOpaque *finalizerOpaque = (FinalizerOpaque *)malloc(sizeof(FinalizerOpaque));
+  if (!finalizerOpaque) {
+    JS_FreeValue(jsContext, result);
+    return JS_ThrowOutOfMemory(jsContext);
+  }
+  state->refCount++;
+  finalizerOpaque->state = state;
   finalizerOpaque->id = id;
   JS_SetOpaque(result, finalizerOpaque);
 
   return result;
 }
 
-/**
- * Compiles and executes [bootstrapJs] using one JSContext to compile and another to execute. We
- * would normally just use JS_Eval but we've disabled eval on that JSContext as a security
- * precaution.
- *
- * In order to compile with one JSContext and run on another, we do an encode/decode cycle on the
- * intermediate function. That's a simple (if inefficient) way to move a function across contexts.
- *
- * Returns 1 on success, -1 on error.
- */
-static int compileAndExecuteJs(JSContext *jsContext, JSContext *jsContextForCompiling, char *sourceCode) {
+static int compileAndExecuteJs(JSContext *jsContext, JSContext *jsContextForCompiling, const char *sourceCode) {
   int result = 1;
+
+  // Fast path: when eval is enabled on jsContext (or same context passed), evaluate directly
+  // without bytecode serialize/deserialize overhead.
+  if (jsContextForCompiling == NULL || jsContextForCompiling == jsContext) {
+    JSValue bootstrapResult = JS_Eval(jsContext, sourceCode, strlen(sourceCode),
+                                      "finalization-registry.c", JS_EVAL_FLAG_STRICT);
+    if (JS_IsException(bootstrapResult)) {
+      result = -1;
+    }
+    JS_FreeValue(jsContext, bootstrapResult);
+    return result;
+  }
 
   JSValue compiledFunction = JS_Eval(jsContextForCompiling, sourceCode, strlen(sourceCode),
                                      "finalization-registry.c",
@@ -152,45 +183,39 @@ static int compileAndExecuteJs(JSContext *jsContext, JSContext *jsContextForComp
   return result;
 }
 
-/*
- * This sets up the native primitives to support finalization. It's equivalent to the following
- * pseudocode.
- *
- * Declare the finalization registry class (public API) and enqueueFinalizer() method (bridges from
- * GC into user code). These are defined inline in JavaScript.
- *
- *   class FinalizationRegistry {
- *     ...
- *   }
- *
- *   function app_cash_zipline_enqueueFinalizer(id) {
- *     ...
- *   }
- *
- * Declare the finalizer class and configure the C function that's called when instances are
- * collected.
- *
- *   class Finalizer {
- *   }
- *
- *   Finalizer::class.setInstanceFinalizer(jsFinalizerCollected)
- *
- * Declare newFinalizer() to call the C factory method.
- *
- *   globalThis.app_cash_zipline_newFinalizer = jsNewFinalizer;
- *
- * Returns < 0 on failure, 1 on success.
- */
 int installFinalizationRegistry(JSContext *jsContext, JSContext *jsContextForCompiling) {
   int result = 1;
-  JSRuntime* jsRuntime = JS_GetRuntime(jsContext);
+  JSRuntime *jsRuntime = JS_GetRuntime(jsContext);
 
   if (finalizerClassId == 0) {
     JS_NewClassID(&finalizerClassId);
   }
+  if (finalizerStateClassId == 0) {
+    JS_NewClassID(&finalizerStateClassId);
+  }
+
+  // Register native classes once per JSRuntime (safe across multiple contexts on one runtime).
+  if (!JS_IsRegisteredClass(jsRuntime, finalizerClassId)) {
+    JSClassDef classDef;
+    memset(&classDef, 0, sizeof(JSClassDef));
+    classDef.class_name = "Finalizer";
+    classDef.finalizer = jsFinalizerCollected;
+    if (JS_NewClass(jsRuntime, finalizerClassId, &classDef) < 0) {
+      return -1;
+    }
+  }
+  if (!JS_IsRegisteredClass(jsRuntime, finalizerStateClassId)) {
+    JSClassDef stateDef;
+    memset(&stateDef, 0, sizeof(JSClassDef));
+    stateDef.class_name = "FinalizerState";
+    stateDef.finalizer = jsFinalizerStateCollected;
+    if (JS_NewClass(jsRuntime, finalizerStateClassId, &stateDef) < 0) {
+      return -1;
+    }
+  }
 
   // Define the runtime API in regular JavaScript.
-  char* bootstrapJs =
+  static const char *bootstrapJs =
     "class FinalizationRegistry {\n"
     "  static nextId = 1;\n"
     "  static idToFunction = {};\n"
@@ -214,26 +239,49 @@ int installFinalizationRegistry(JSContext *jsContext, JSContext *jsContextForCom
     result = -1;
   }
 
-  // Declare the Finalizer class.
-  JSClassDef classDef;
-  memset(&classDef, 0, sizeof(JSClassDef));
-  classDef.class_name = "Finalizer";
-  classDef.finalizer = jsFinalizerCollected;
-  if (JS_NewClass(jsRuntime, finalizerClassId, &classDef) < 0) {
-    result = -1;
+  JSValue stateObj = JS_NewObjectClass(jsContext, finalizerStateClassId);
+  if (JS_IsException(stateObj)) {
+    return -1;
   }
+  FinalizerContextState *state = (FinalizerContextState *)malloc(sizeof(FinalizerContextState));
+  if (!state) {
+    JS_FreeValue(jsContext, stateObj);
+    return -1;
+  }
+  state->jsContext = jsContext;
+  state->refCount = 1;
+  JS_SetOpaque(stateObj, state);
 
-  // Declare globalThis.app_cash_zipline_newFinalizer().
   JSValue global = JS_GetGlobalObject(jsContext);
   const JSAtom newFinalizerName = JS_NewAtom(jsContext, "app_cash_zipline_newFinalizer");
-  JSValue newFinalizerFunction = JS_NewCFunction(jsContext, jsNewFinalizer,
-                                                 "app_cash_zipline_newFinalizer", 1);
+  JSValue newFinalizerFunction = JS_NewCFunctionData(jsContext, jsNewFinalizer, 1, 0, 1, &stateObj);
+
+  // Store stateObj as a non-enumerable global property so detachFinalizationRegistry() can find it.
+  if (JS_DefinePropertyValueStr(jsContext, global, kFinalizerStateProp, stateObj, 0) < 0) {
+    result = -1;
+  }
   if (JS_HasProperty(jsContext, global, newFinalizerName)
       || JS_SetProperty(jsContext, global, newFinalizerName, newFinalizerFunction) < 0) {
+    JS_FreeValue(jsContext, newFinalizerFunction);
     result = -1;
   }
   JS_FreeAtom(jsContext, newFinalizerName);
   JS_FreeValue(jsContext, global);
 
   return result;
+}
+
+void detachFinalizationRegistry(JSContext *jsContext) {
+  if (!jsContext || finalizerStateClassId == 0) return;
+  JSValue global = JS_GetGlobalObject(jsContext);
+  JSValue stateObj = JS_GetPropertyStr(jsContext, global, kFinalizerStateProp);
+  if (JS_IsObject(stateObj)) {
+    FinalizerContextState *state =
+        (FinalizerContextState *)JS_GetOpaque(stateObj, finalizerStateClassId);
+    if (state) {
+      state->jsContext = NULL;
+    }
+  }
+  JS_FreeValue(jsContext, stateObj);
+  JS_FreeValue(jsContext, global);
 }

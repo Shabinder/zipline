@@ -18,8 +18,8 @@ import kotlin.test.assertTrue
  */
 class SolverBenchmark {
   @Test fun wholePlayerRewrite() {
-    val assets = File(SOLVER_ASSETS)
-    val player = File(PLAYER)
+    val assets = File(System.getenv("SOLVER_ASSETS") ?: System.getProperty("solver.assets") ?: SOLVER_ASSETS)
+    val player = File(System.getenv("SOLVER_PLAYER") ?: System.getProperty("solver.player") ?: PLAYER)
     if (!assets.isDirectory || !player.isFile) {
       println("BENCH|skipped - solver assets or player missing")
       return

@@ -22,6 +22,7 @@
 #include "quickjs/quickjs.h"
 
 class Context;
+class SharedRuntime;
 
 class OutboundCallChannel {
 public:
@@ -29,11 +30,15 @@ public:
 
   ~OutboundCallChannel();
 
+  void detachContext() { context = nullptr; }
+
+  static JSClassID classId();
   static JSValue call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue takeResultBuffers(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue disconnect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 private:
+  SharedRuntime* runtime;
   Context* context;
   const std::string name;
   jobject javaThis;

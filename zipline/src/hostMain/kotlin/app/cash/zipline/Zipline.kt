@@ -200,7 +200,40 @@ actual class Zipline private constructor(
       serializersModule: SerializersModule = EmptySerializersModule(),
       eventListener: EventListener = EventListener.NONE,
     ): Zipline {
-      val quickJs = QuickJs.create()
+      return createWithQuickJs(
+        quickJs = QuickJs.create(),
+        dispatcher = dispatcher,
+        serializersModule = serializersModule,
+        eventListener = eventListener,
+      )
+    }
+
+    /**
+     * Create a [Zipline] instance backed by a lightweight isolated context hosted inside a shared
+     * [QuickJsRuntime]. Closing the returned [Zipline] closes only its child context and leaves
+     * sibling contexts on [runtime] unaffected.
+     */
+    @EngineApi
+    fun create(
+      runtime: QuickJsRuntime,
+      dispatcher: CoroutineDispatcher,
+      serializersModule: SerializersModule = EmptySerializersModule(),
+      eventListener: EventListener = EventListener.NONE,
+    ): Zipline {
+      return createWithQuickJs(
+        quickJs = runtime.newContext(),
+        dispatcher = dispatcher,
+        serializersModule = serializersModule,
+        eventListener = eventListener,
+      )
+    }
+
+    private fun createWithQuickJs(
+      quickJs: QuickJs,
+      dispatcher: CoroutineDispatcher,
+      serializersModule: SerializersModule,
+      eventListener: EventListener,
+    ): Zipline {
       // The default stack size is 256 KiB. QuickJS is not graceful when the stack size is exceeded
       // so we set a high limit so it only fails on definitely buggy code, not just recursive code.
       // Expect callers to use 8 MiB stack sizes for their calling threads.
