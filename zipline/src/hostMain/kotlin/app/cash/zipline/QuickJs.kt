@@ -32,6 +32,12 @@ expect class QuickJs : AutoCloseable {
      */
     fun create(): QuickJs
 
+    /**
+     * Create a shared QuickJS runtime that can host multiple isolated [QuickJs] contexts via
+     * [QuickJsRuntime.newContext].
+     */
+    fun createSharedRuntime(): QuickJsRuntime
+
     val version: String
   }
 
@@ -45,6 +51,9 @@ expect class QuickJs : AutoCloseable {
 
   /** Memory usage statistics for the JavaScript engine. */
   val memoryUsage: MemoryUsage
+
+  /** Compute current QuickJS memory usage statistics via `JS_ComputeMemoryUsage`. */
+  fun computeMemoryUsage(): MemoryUsage
 
   /** Default is -1. Use -1 for no limit. */
   var memoryLimit: Long

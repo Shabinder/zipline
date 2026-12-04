@@ -54,17 +54,17 @@ import app.cash.zipline.quickjs.JS_NewInt32
 import app.cash.zipline.quickjs.JS_NewArrayBufferCopy
 import app.cash.zipline.quickjs.JS_NewTypedArray
 import app.cash.zipline.quickjs.JS_SetPropertyUint32
+import app.cash.zipline.quickjs.JS_GetContextOpaque
 import app.cash.zipline.quickjs.JS_GetPropertyStr
 import app.cash.zipline.quickjs.JS_GetRuntime
-import app.cash.zipline.quickjs.JS_GetRuntimeOpaque
 import app.cash.zipline.quickjs.JS_HasProperty
 import app.cash.zipline.quickjs.JS_IsArray
 import app.cash.zipline.quickjs.JS_IsException
+import app.cash.zipline.quickjs.JS_IsRegisteredClass
 import app.cash.zipline.quickjs.JS_IsUndefined
 import app.cash.zipline.quickjs.JS_NewAtom
 import app.cash.zipline.quickjs.JS_NewClass
 import app.cash.zipline.quickjs.JS_NewClassID
-import app.cash.zipline.quickjs.JS_NewContext
 import app.cash.zipline.quickjs.JS_NewContextNoEval
 import app.cash.zipline.quickjs.JS_NewObjectClass
 import app.cash.zipline.quickjs.JS_NewRuntime
@@ -74,13 +74,13 @@ import app.cash.zipline.quickjs.JS_READ_OBJ_REFERENCE
 import app.cash.zipline.quickjs.JS_ReadObject
 import app.cash.zipline.quickjs.JS_ResolveModule
 import app.cash.zipline.quickjs.JS_RunGC
+import app.cash.zipline.quickjs.JS_SetContextOpaque
 import app.cash.zipline.quickjs.JS_SetGCThreshold
 import app.cash.zipline.quickjs.JS_SetInterruptHandler
 import app.cash.zipline.quickjs.JS_SetMaxStackSize
 import app.cash.zipline.quickjs.JS_SetMemoryLimit
 import app.cash.zipline.quickjs.JS_SetProperty
 import app.cash.zipline.quickjs.JS_SetPropertyFunctionList
-import app.cash.zipline.quickjs.JS_SetRuntimeOpaque
 import app.cash.zipline.quickjs.JS_TAG_BOOL
 import app.cash.zipline.quickjs.JS_TAG_EXCEPTION
 import app.cash.zipline.quickjs.JS_TAG_FLOAT64
@@ -102,6 +102,7 @@ import app.cash.zipline.quickjs.JsValueGetBool
 import app.cash.zipline.quickjs.JsValueGetFloat64
 import app.cash.zipline.quickjs.JsValueGetInt
 import app.cash.zipline.quickjs.JsValueGetNormTag
+import app.cash.zipline.quickjs.detachFinalizationRegistry
 import app.cash.zipline.quickjs.installFinalizationRegistry
 import app.cash.zipline.quickjs.js_free
 import kotlin.experimental.ExperimentalNativeApi
@@ -137,10 +138,15 @@ import kotlinx.cinterop.value
 
 @EngineApi
 actual class QuickJs private constructor(
-  private val runtime: CPointer<JSRuntime>,
+  private val sharedRuntime: NativeSharedRuntime,
   internal val context: CPointer<JSContext>,
-  internal val contextForCompiling: CPointer<JSContext>,
+  initialMemoryLimit: Long = -1L,
+  initialGcThreshold: Long = -1L,
+  initialMaxStackSize: Long = -1L,
 ) : AutoCloseable {
+  private val runtime: CPointer<JSRuntime>
+    get() = sharedRuntime.runtime
+
   actual companion object {
     actual fun create(): QuickJs {
       val runtime = JS_NewRuntime() ?: throw OutOfMemoryError()
@@ -149,21 +155,32 @@ actual class QuickJs private constructor(
         JS_FreeRuntime(runtime)
         throw OutOfMemoryError()
       }
-      val contextForCompiling = JS_NewContext(runtime)
-      if (contextForCompiling == null) {
-        JS_FreeRuntime(runtime)
-        throw OutOfMemoryError()
-      }
-      return QuickJs(runtime, context, contextForCompiling)
+      return QuickJs(NativeSharedRuntime(runtime), context)
         .apply {
           // Explicitly assign default values to these properties so the backing fields values
           // are consistent with their native fields. (QuickJS doesn't offer accessors for these.)
-          // TODO extract this somewhere common to share with jniMain/
           memoryLimit = -1L
           gcThreshold = 256L * 1024L
           maxStackSize = 512L * 1024L // Override the QuickJS default which is 256 KiB
-          installFinalizationRegistry(context, contextForCompiling)
         }
+    }
+
+    actual fun createSharedRuntime(): QuickJsRuntime = QuickJsRuntime.create()
+
+    internal fun fromSharedRuntime(
+      sharedRuntime: NativeSharedRuntime,
+      context: CPointer<JSContext>,
+      initialMemoryLimit: Long,
+      initialGcThreshold: Long,
+      initialMaxStackSize: Long,
+    ): QuickJs {
+      return QuickJs(
+        sharedRuntime = sharedRuntime,
+        context = context,
+        initialMemoryLimit = initialMemoryLimit,
+        initialGcThreshold = initialGcThreshold,
+        initialMaxStackSize = initialMaxStackSize,
+      )
     }
 
     actual val version: String
@@ -173,10 +190,9 @@ actual class QuickJs private constructor(
   private val jsInterruptHandlerCFunction = staticCFunction(::jsInterruptHandlerGlobal)
   private val thisPtr = StableRef.create(this)
   init {
-    JS_SetRuntimeOpaque(runtime, thisPtr.asCPointer())
-    JS_SetInterruptHandler(runtime, jsInterruptHandlerCFunction, thisPtr.asCPointer())
-
+    JS_SetContextOpaque(context, thisPtr.asCPointer())
     JS_AddGlobalThisGc(context)
+    installFinalizationRegistry(context, context)
   }
 
   private var closed = false
@@ -194,8 +210,10 @@ actual class QuickJs private constructor(
       // TODO: propagate the interrupt handler's exceptions through JS.
       true // Halt JS.
     } finally {
-      // Restore handler.
-      JS_SetInterruptHandler(runtime, jsInterruptHandlerCFunction, thisPtr.asCPointer())
+      // Restore handler if still set.
+      if (this.interruptHandler != null) {
+        JS_SetInterruptHandler(runtime, jsInterruptHandlerCFunction, thisPtr.asCPointer())
+      }
     }
 
     return if (result) 1 else 0
@@ -206,49 +224,26 @@ actual class QuickJs private constructor(
       checkNotClosed()
 
       field = value
+      if (value != null) {
+        sharedRuntime.interruptOwner = this
+        JS_SetInterruptHandler(runtime, jsInterruptHandlerCFunction, thisPtr.asCPointer())
+      } else if (sharedRuntime.interruptOwner === this) {
+        sharedRuntime.interruptOwner = null
+        JS_SetInterruptHandler(runtime, null, null)
+      }
     }
 
   /** Memory usage statistics for the JavaScript engine. */
   actual val memoryUsage: MemoryUsage
     get() {
       checkNotClosed()
-
-      memScoped {
-        val jsMemoryUsage = alloc<JSMemoryUsage>()
-        JS_ComputeMemoryUsage(runtime, jsMemoryUsage.ptr)
-        return MemoryUsage(
-          jsMemoryUsage.malloc_count,
-          jsMemoryUsage.malloc_size,
-          jsMemoryUsage.malloc_limit,
-          jsMemoryUsage.memory_used_count,
-          jsMemoryUsage.memory_used_size,
-          jsMemoryUsage.atom_count,
-          jsMemoryUsage.atom_size,
-          jsMemoryUsage.str_count,
-          jsMemoryUsage.str_size,
-          jsMemoryUsage.obj_count,
-          jsMemoryUsage.obj_size,
-          jsMemoryUsage.prop_count,
-          jsMemoryUsage.prop_size,
-          jsMemoryUsage.shape_count,
-          jsMemoryUsage.shape_size,
-          jsMemoryUsage.js_func_count,
-          jsMemoryUsage.js_func_size,
-          jsMemoryUsage.js_func_code_size,
-          jsMemoryUsage.js_func_pc2line_count,
-          jsMemoryUsage.js_func_pc2line_size,
-          jsMemoryUsage.c_func_count,
-          jsMemoryUsage.array_count,
-          jsMemoryUsage.fast_array_count,
-          jsMemoryUsage.fast_array_elements,
-          jsMemoryUsage.binary_object_count,
-          jsMemoryUsage.binary_object_size,
-        )
-      }
+      return sharedRuntime.memoryUsage()
     }
 
+  actual fun computeMemoryUsage(): MemoryUsage = memoryUsage
+
   /** Default is -1. Use -1 for no limit. */
-  actual var memoryLimit: Long = -1L
+  actual var memoryLimit: Long = initialMemoryLimit
     set(value) {
       checkNotClosed()
 
@@ -257,7 +252,7 @@ actual class QuickJs private constructor(
     }
 
   /** Default is 256 KiB. Use -1 to disable automatic GC. */
-  actual var gcThreshold: Long = -1L
+  actual var gcThreshold: Long = initialGcThreshold
     set(value) {
       checkNotClosed()
 
@@ -266,7 +261,7 @@ actual class QuickJs private constructor(
     }
 
   /** Default is 512 KiB. Use 0 to disable the maximum stack size check. */
-  actual var maxStackSize: Long = -1L
+  actual var maxStackSize: Long = initialMaxStackSize
     set(value) {
       checkNotClosed()
 
@@ -275,8 +270,24 @@ actual class QuickJs private constructor(
     }
 
   actual fun evaluate(script: String, fileName: String): Any? {
-    val bytecode = compile(script, fileName)
-    return execute(bytecode)
+    checkNotClosed()
+
+    val sourceCodeUtf8 = script.utf8
+    val value = JS_Eval(
+      context,
+      sourceCodeUtf8,
+      // Drop trailing '\0':
+      (sourceCodeUtf8.size - 1).convert(),
+      fileName.utf8,
+      JS_EVAL_FLAG_STRICT,
+    )
+    if (JS_IsException(value) != 0) {
+      JS_FreeValue(context, value)
+      throwJsException()
+    }
+    val result = value.toKotlinInstanceOrNull()
+    JS_FreeValue(context, value)
+    return result
   }
 
   actual fun compile(sourceCode: String, fileName: String): ByteArray {
@@ -284,7 +295,7 @@ actual class QuickJs private constructor(
 
     val sourceCodeUtf8 = sourceCode.utf8
     val compiled = JS_Eval(
-      contextForCompiling,
+      context,
       sourceCodeUtf8,
       // Drop trailing '\0':
       (sourceCodeUtf8.size - 1).convert(),
@@ -297,7 +308,7 @@ actual class QuickJs private constructor(
     val result = memScoped {
       val bufferLengthVar = alloc<size_tVar>()
       val buffer = JS_WriteObject(
-        contextForCompiling,
+        context,
         bufferLengthVar.ptr,
         compiled,
         JS_WRITE_OBJ_BYTECODE or JS_WRITE_OBJ_REFERENCE,
@@ -310,8 +321,8 @@ actual class QuickJs private constructor(
         null
       }
 
-      JS_FreeValue(contextForCompiling, compiled)
-      js_free(contextForCompiling, buffer)
+      JS_FreeValue(context, compiled)
+      js_free(context, buffer)
 
       result
     }
@@ -356,14 +367,17 @@ actual class QuickJs private constructor(
       }
 
       val outboundCallChannelClassId = memScoped {
-        val id = alloc<JSClassIDVar>()
-        JS_NewClassID(id.ptr)
-
-        val classDef = alloc<JSClassDef>()
-        classDef.class_name = "OutboundCallChannel".cstr.ptr
-        JS_NewClass(runtime, id.value, classDef.ptr)
-
-        id.value.toInt() // Why doesn't JS_NewObjectClass accept a UInt / JSClassID?
+        if (nativeOutboundCallChannelClassId == 0u) {
+          val id = alloc<JSClassIDVar>()
+          JS_NewClassID(id.ptr)
+          nativeOutboundCallChannelClassId = id.value
+        }
+        if (JS_IsRegisteredClass(runtime, nativeOutboundCallChannelClassId) == 0) {
+          val classDef = alloc<JSClassDef>()
+          classDef.class_name = "OutboundCallChannel".cstr.ptr
+          JS_NewClass(runtime, nativeOutboundCallChannelClassId, classDef.ptr)
+        }
+        nativeOutboundCallChannelClassId.toInt()
       }
 
       val jsOutboundCallChannel = JS_NewObjectClass(context, outboundCallChannelClassId)
@@ -457,13 +471,18 @@ actual class QuickJs private constructor(
 
   actual override fun close() {
     if (!closed) {
+      if (sharedRuntime.interruptOwner === this) {
+        sharedRuntime.interruptOwner = null
+        JS_SetInterruptHandler(runtime, null, null)
+      }
       functionList?.let { ptr ->
         nativeHeap.free(ptr)
       }
       functionList = null
-      JS_FreeContext(contextForCompiling)
+      detachFinalizationRegistry(context)
+      JS_SetContextOpaque(context, null)
       JS_FreeContext(context)
-      JS_FreeRuntime(runtime)
+      sharedRuntime.release()
       thisPtr.dispose()
       closed = true
     }
@@ -639,6 +658,8 @@ actual class QuickJs private constructor(
   }
 }
 
+private var nativeOutboundCallChannelClassId: UInt = 0u
+
 internal fun jsInterruptHandlerGlobal(runtime: CPointer<JSRuntime>?, opaque: COpaquePointer?): Int {
   val quickJs = opaque!!.asStableRef<QuickJs>().get()
   return quickJs.jsInterruptHandler(runtime)
@@ -651,7 +672,7 @@ internal fun outboundCall(
   argc: Int,
   argv: CArrayPointer<JSValue>,
 ): CValue<JSValue> {
-  val quickJs = JS_GetRuntimeOpaque(JS_GetRuntime(context))!!.asStableRef<QuickJs>().get()
+  val quickJs = JS_GetContextOpaque(context)!!.asStableRef<QuickJs>().get()
   return try {
     quickJs.jsOutboundCall(argc, argv)
   } catch (t: Throwable) {
@@ -667,7 +688,7 @@ internal fun outboundTakeResultBuffers(
   argc: Int,
   argv: CArrayPointer<JSValue>,
 ): CValue<JSValue> {
-  val quickJs = JS_GetRuntimeOpaque(JS_GetRuntime(context))!!.asStableRef<QuickJs>().get()
+  val quickJs = JS_GetContextOpaque(context)!!.asStableRef<QuickJs>().get()
   return try {
     quickJs.jsOutboundTakeResultBuffers()
   } catch (t: Throwable) {
@@ -683,7 +704,7 @@ internal fun outboundDisconnect(
   argc: Int,
   argv: CArrayPointer<JSValue>,
 ): CValue<JSValue> {
-  val quickJs = JS_GetRuntimeOpaque(JS_GetRuntime(context))!!.asStableRef<QuickJs>().get()
+  val quickJs = JS_GetContextOpaque(context)!!.asStableRef<QuickJs>().get()
   return try {
     quickJs.jsOutboundDisconnect(argc, argv)
   } catch (t: Throwable) {

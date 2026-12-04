@@ -15,6 +15,16 @@
  */
 package app.cash.zipline
 
+private val nativeLibraryLock = Any()
+
+@Volatile
+private var nativeLibraryLoaded = false
+
 internal actual fun loadNativeLibrary() {
-  System.loadLibrary("quickjs")
+  if (nativeLibraryLoaded) return
+  synchronized(nativeLibraryLock) {
+    if (nativeLibraryLoaded) return
+    System.loadLibrary("quickjs")
+    nativeLibraryLoaded = true
+  }
 }

@@ -39,27 +39,45 @@ fn setupTarget(b: *std.Build, tag: std.Target.Os.Tag, arch: std.Target.Cpu.Arch,
     }
   );
 
+  const hot_c_flags: []const []const u8 = if (tag == .windows)
+    &.{ "-std=gnu99", "-O2", "-DNDEBUG", "-fstrict-aliasing" }
+  else
+    &.{ "-std=gnu99", "-O2", "-DNDEBUG", "-fstrict-aliasing", "-fvisibility=hidden" };
+
+  const cold_c_flags: []const []const u8 = if (tag == .windows)
+    &.{ "-std=gnu99", "-Os", "-DNDEBUG", "-fstrict-aliasing" }
+  else
+    &.{ "-std=gnu99", "-Os", "-DNDEBUG", "-fstrict-aliasing", "-fvisibility=hidden" };
+
+  const cpp_flags: []const []const u8 = if (tag == .windows)
+    &.{ "-std=c++11", "-Os", "-DNDEBUG", "-fstrict-aliasing" }
+  else
+    &.{ "-std=c++11", "-Os", "-DNDEBUG", "-fstrict-aliasing", "-fvisibility=hidden" };
+
   lib.root_module.link_libc = true;
-  // TODO Tree-walk these two dirs for all C files.
+  // Hot interpreter & SIMD JNI string bridge compiled at -O2 (JS_CallInternal is ~56% of CPU).
+  lib.root_module.addCSourceFiles(.{
+    .files = &.{
+      "native/jni_string_util.c",
+      "native/quickjs/quickjs.c",
+    },
+    .flags = hot_c_flags,
+  });
+  // Cold Unicode/RegExp tables and glue stay at -Os to keep mobile/desktop binary size compact.
   lib.root_module.addCSourceFiles(.{
     .files = &.{
       "native/common/context-no-eval.c",
       "native/common/finalization-registry.c",
       "native/common/global-gc.c",
-      "native/jni_string_util.c",
       "native/quickjs/cutils.c",
       "native/quickjs/dtoa.c",
       "native/quickjs/libregexp.c",
       "native/quickjs/libunicode.c",
-      "native/quickjs/quickjs.c",
     },
-    .flags = &.{
-      "-std=gnu99",
-    },
+    .flags = cold_c_flags,
   });
 
   lib.root_module.link_libcpp = true;
-  // TODO Tree-walk this dirs for all C++ files.
   lib.root_module.addCSourceFiles(.{
     .files = &.{
       "native/Context.cpp",
@@ -68,9 +86,7 @@ fn setupTarget(b: *std.Build, tag: std.Target.Os.Tag, arch: std.Target.Cpu.Arch,
       "native/OutboundCallChannel.cpp",
       "native/quickjs-jni.cpp",
     },
-    .flags = &.{
-      "-std=c++11",
-    },
+    .flags = cpp_flags,
   });
 
   const install = b.addInstallArtifact(lib, .{

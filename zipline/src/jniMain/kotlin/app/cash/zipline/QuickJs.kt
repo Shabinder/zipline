@@ -31,6 +31,9 @@ import java.io.Closeable
 @EngineApi
 actual class QuickJs private constructor(
   internal var context: Long,
+  initialMemoryLimit: Long = -1L,
+  initialGcThreshold: Long = -1L,
+  initialMaxStackSize: Long = -1L,
 ) : AutoCloseable,
   Closeable {
   actual companion object {
@@ -60,6 +63,23 @@ actual class QuickJs private constructor(
     }
 
     @JvmStatic
+    actual fun createSharedRuntime(): QuickJsRuntime = QuickJsRuntime.create()
+
+    internal fun fromSharedRuntime(
+      context: Long,
+      initialMemoryLimit: Long,
+      initialGcThreshold: Long,
+      initialMaxStackSize: Long,
+    ): QuickJs {
+      return QuickJs(
+        context = context,
+        initialMemoryLimit = initialMemoryLimit,
+        initialGcThreshold = initialGcThreshold,
+        initialMaxStackSize = initialMaxStackSize,
+      )
+    }
+
+    @JvmStatic
     external fun createContext(): Long
 
     actual val version: String
@@ -82,22 +102,24 @@ actual class QuickJs private constructor(
   actual val memoryUsage: MemoryUsage
     get() = memoryUsage(context) ?: throw AssertionError()
 
+  actual fun computeMemoryUsage(): MemoryUsage = memoryUsage
+
   /** Default is -1. Use -1 for no limit. */
-  actual var memoryLimit: Long = -1L
+  actual var memoryLimit: Long = initialMemoryLimit
     set(value) {
       field = value
       setMemoryLimit(context, value)
     }
 
   /** Default is 256 KiB. Use -1 to disable automatic GC. */
-  actual var gcThreshold: Long = -1L
+  actual var gcThreshold: Long = initialGcThreshold
     set(value) {
       field = value
       setGcThreshold(context, value)
     }
 
   /** Default is 512 KiB. Use 0 to disable the maximum stack size check. */
-  actual var maxStackSize: Long = -1L
+  actual var maxStackSize: Long = initialMaxStackSize
     set(value) {
       field = value
       setMaxStackSize(context, value)
@@ -110,8 +132,7 @@ actual class QuickJs private constructor(
    * @throws QuickJsException if there is an error evaluating the script.
    */
   actual fun evaluate(script: String, fileName: String): Any? {
-    val bytecode = compile(script, fileName)
-    return execute(bytecode)
+    return execute(context, script, fileName)
   }
 
   internal actual fun initOutboundChannel(outboundChannel: CallChannel) {
@@ -180,6 +201,7 @@ actual class QuickJs private constructor(
   private external fun getInboundCallChannel(context: Long, name: String): Long
   private external fun setOutboundCallChannel(context: Long, name: String, callChannel: CallChannel)
   private external fun execute(context: Long, bytecode: ByteArray): Any?
+  private external fun execute(context: Long, sourceCode: String, fileName: String): Any?
   private external fun compile(context: Long, sourceCode: String, fileName: String): ByteArray
   private external fun setInterruptHandler(context: Long, interruptHandler: InterruptHandler?)
   private external fun memoryUsage(context: Long): MemoryUsage?

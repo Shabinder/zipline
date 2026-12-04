@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "Context.h"
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <assert.h>
@@ -26,93 +27,163 @@
 #include "jni_string_util.h"
 #include "quickjs/quickjs.h"
 
-/**
- * This signature satisfies the JSInterruptHandler typedef. It is always installed but only does
- * work if a Kotlin InterruptHandler is configured.
- */
-int jsInterruptHandlerPoll(JSRuntime* jsRuntime, void *opaque) {
-  auto context = reinterpret_cast<Context*>(opaque);
-  auto interruptHandler = context->interruptHandler;
-  if (interruptHandler == nullptr) return 0;
-
-  JS_SetInterruptHandler(context->jsRuntime, NULL, NULL); // Suppress re-enter.
-  auto env = context->getEnv();
-  const jboolean halt = env->CallBooleanMethod(interruptHandler, context->interruptHandlerPoll);
-  JS_SetInterruptHandler(context->jsRuntime, &jsInterruptHandlerPoll, context); // Restore handler.
-  // TODO: propagate the interrupt handler's exceptions through JS.
-  return halt;
-}
-
 namespace {
 
+int jsInterruptHandlerPoll(JSRuntime* jsRuntime, void* opaque) {
+  (void)jsRuntime;
+  auto runtime = reinterpret_cast<SharedRuntime*>(opaque);
+  return runtime->pollInterruptHandler();
+}
+
 void jsFinalizeOutboundCallChannel(JSRuntime* jsRuntime, JSValue val) {
-  auto context = reinterpret_cast<const Context*>(JS_GetRuntimeOpaque(jsRuntime));
-  if (context) {
-    delete reinterpret_cast<OutboundCallChannel*>(
-        JS_GetOpaque(val, context->outboundCallChannelClassId));
+  (void)jsRuntime;
+  auto channel = reinterpret_cast<OutboundCallChannel*>(
+      JS_GetOpaque(val, OutboundCallChannel::classId()));
+  if (channel) {
+    JS_SetOpaque(val, nullptr);
+    delete channel;
   }
 }
 
 struct JniThreadDetacher {
   JavaVM& javaVm;
 
-  JniThreadDetacher(JavaVM* javaVm) : javaVm(*javaVm) {
-  }
+  explicit JniThreadDetacher(JavaVM* javaVm) : javaVm(*javaVm) {}
 
   ~JniThreadDetacher() {
     javaVm.DetachCurrentThread();
   }
 };
 
+/**
+ * Helper to expose a Java string as standard UTF-8/WTF-8 (NUL-terminated) using the
+ * ASCII stack-buffer fast path when possible, falling back to SIMD UTF-16 -> UTF-8 conversion.
+ */
+struct ScopedUtf8String {
+  static constexpr jsize kStackLimit = 4096;
+
+  JNIEnv* env;
+  jstring jstr;
+  char stackBuf[kStackLimit + 1];
+  const char* data;
+  size_t length;
+  enum class Kind { Empty, Stack, JniChars, HeapUtf8 } kind;
+  JniUtf8String heapUtf8;
+
+  ScopedUtf8String(JNIEnv* env, jstring jstr)
+      : env(env), jstr(jstr), data(""), length(0), kind(Kind::Empty), heapUtf8{nullptr, 0} {
+    if (jstr == nullptr) {
+      return;
+    }
+    const jsize utf16Length = env->GetStringLength(jstr);
+    if (utf16Length == 0) {
+      return;
+    }
+    const jsize mutf8Length = env->GetStringUTFLength(jstr);
+    if (mutf8Length == utf16Length) {
+      // Every UTF-16 code unit is in 0x0001..0x007F (Modified UTF-8 === Standard UTF-8).
+      if (utf16Length <= kStackLimit) {
+        env->GetStringUTFRegion(jstr, 0, utf16Length, stackBuf);
+        stackBuf[utf16Length] = '\0';
+        data = stackBuf;
+        length = static_cast<size_t>(utf16Length);
+        kind = Kind::Stack;
+      } else {
+        const char* chars = env->GetStringUTFChars(jstr, nullptr);
+        if (chars != nullptr) {
+          data = chars;
+          length = static_cast<size_t>(utf16Length);
+          kind = Kind::JniChars;
+        } else {
+          data = nullptr;
+        }
+      }
+      return;
+    }
+    if (jni_string_to_utf8(env, jstr, &heapUtf8)) {
+      data = heapUtf8.data;
+      length = heapUtf8.length;
+      kind = Kind::HeapUtf8;
+    } else {
+      data = nullptr;
+    }
+  }
+
+  ~ScopedUtf8String() {
+    if (kind == Kind::JniChars && data != nullptr) {
+      env->ReleaseStringUTFChars(jstr, data);
+    } else if (kind == Kind::HeapUtf8) {
+      jni_utf8_string_release(&heapUtf8);
+    }
+  }
+
+  bool ok() const { return data != nullptr; }
+};
+
 } // anonymous namespace
 
-Context::Context(JNIEnv* env)
-    : jniVersion(env->GetVersion()),
+// --- SharedRuntime ---
+
+SharedRuntime::SharedRuntime(JNIEnv* env)
+    : javaVm(nullptr),
+      jniVersion(env->GetVersion()),
       jsRuntime(JS_NewRuntime()),
-      jsContext(JS_NewContextNoEval(jsRuntime)),
-      jsContextForCompiling(JS_NewContext(jsRuntime)),
-      outboundCallChannelClassId(0),
-      lengthAtom(JS_NewAtom(jsContext, "length")),
-      callAtom(JS_NewAtom(jsContext, "call")),
-      takeResultBuffersAtom(JS_NewAtom(jsContext, "takeResultBuffers")),
-      disconnectAtom(JS_NewAtom(jsContext, "disconnect")),
+      refCount(1),
       booleanClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Boolean")))),
       integerClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Integer")))),
       doubleClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Double")))),
       objectClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Object")))),
       byteArrayClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("[B")))),
+      memoryUsageClass(nullptr),
       quickJsExceptionClass(static_cast<jclass>(env->NewGlobalRef(
           env->FindClass("app/cash/zipline/QuickJsException")))),
+      interruptHandlerClass(static_cast<jclass>(env->NewGlobalRef(
+          env->FindClass("app/cash/zipline/InterruptHandler")))),
       booleanValueOf(env->GetStaticMethodID(booleanClass, "valueOf", "(Z)Ljava/lang/Boolean;")),
       integerValueOf(env->GetStaticMethodID(integerClass, "valueOf", "(I)Ljava/lang/Integer;")),
       doubleValueOf(env->GetStaticMethodID(doubleClass, "valueOf", "(D)Ljava/lang/Double;")),
+      memoryUsageConstructor(nullptr),
       quickJsExceptionConstructor(env->GetMethodID(quickJsExceptionClass, "<init>",
                                                    "(Ljava/lang/String;Ljava/lang/String;)V")),
-      interruptHandlerClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("app/cash/zipline/InterruptHandler")))),
+      quickJsExceptionAddStack(env->GetStaticMethodID(quickJsExceptionClass, "addJavaScriptStack",
+                                                      "(Ljava/lang/Throwable;Ljava/lang/String;)V")),
       interruptHandlerPoll(env->GetMethodID(interruptHandlerClass, "poll", "()Z")),
+      interruptOwner(nullptr),
       interruptHandler(nullptr) {
   env->GetJavaVM(&javaVm);
-  JS_SetRuntimeOpaque(jsRuntime, this);
-  JS_SetInterruptHandler(jsRuntime, &jsInterruptHandlerPoll, this);
-
-  JS_AddGlobalThisGc(jsContext);
-
-  if (installFinalizationRegistry(jsContext, jsContextForCompiling) < 0) {
-    throwJavaException(env, "java/lang/IllegalStateException",
-                       "Failed to install FinalizationRegistry");
+  // Look up MemoryUsage lazily-safe: if R8 stripped MemoryUsage (never invoked), clear the error.
+  jclass localMemoryUsageClass = env->FindClass("app/cash/zipline/MemoryUsage");
+  if (localMemoryUsageClass != nullptr) {
+    memoryUsageClass = static_cast<jclass>(env->NewGlobalRef(localMemoryUsageClass));
+    memoryUsageConstructor = env->GetMethodID(
+        memoryUsageClass, "<init>", "(JJJJJJJJJJJJJJJJJJJJJJJJJJ)V");
+    env->DeleteLocalRef(localMemoryUsageClass);
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    if (memoryUsageClass != nullptr) {
+      env->DeleteGlobalRef(memoryUsageClass);
+      memoryUsageClass = nullptr;
+    }
+    memoryUsageConstructor = nullptr;
   }
 }
 
-Context::~Context() {
-  for (auto callChannel : callChannels) {
-    delete callChannel;
-  }
+SharedRuntime::~SharedRuntime() {
   auto env = getEnv();
-  for (auto refs : globalReferences) {
-    env->DeleteGlobalRef(refs.second);
+  if (jsRuntime != nullptr) {
+    JS_SetInterruptHandler(jsRuntime, nullptr, nullptr);
+    // Free JSRuntime BEFORE deleting cached JNI global refs, because JS object finalizers
+    // (such as OutboundCallChannel) may still use getEnv() during JS_FreeRuntime.
+    JS_FreeRuntime(jsRuntime);
+    jsRuntime = nullptr;
   }
   if (interruptHandler != nullptr) {
     env->DeleteGlobalRef(interruptHandler);
+    interruptHandler = nullptr;
+  }
+  if (memoryUsageClass != nullptr) {
+    env->DeleteGlobalRef(memoryUsageClass);
   }
   env->DeleteGlobalRef(interruptHandlerClass);
   env->DeleteGlobalRef(quickJsExceptionClass);
@@ -121,13 +192,284 @@ Context::~Context() {
   env->DeleteGlobalRef(doubleClass);
   env->DeleteGlobalRef(integerClass);
   env->DeleteGlobalRef(booleanClass);
-  JS_FreeAtom(jsContext, lengthAtom);
-  JS_FreeAtom(jsContext, callAtom);
-  JS_FreeAtom(jsContext, takeResultBuffersAtom);
-  JS_FreeAtom(jsContext, disconnectAtom);
-  JS_FreeContext(jsContext);
-  JS_FreeContext(jsContextForCompiling);
-  JS_FreeRuntime(jsRuntime);
+}
+
+void SharedRuntime::retain() {
+  refCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void SharedRuntime::release() {
+  if (refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    delete this;
+  }
+}
+
+JNIEnv* SharedRuntime::getEnv() const {
+  JNIEnv* env = nullptr;
+  javaVm->GetEnv(reinterpret_cast<void**>(&env), jniVersion);
+  if (env) {
+    return env;
+  }
+
+  javaVm->AttachCurrentThread(
+#ifdef __ANDROID__
+      &env,
+#else
+      reinterpret_cast<void**>(&env),
+#endif
+      nullptr);
+  if (env) {
+    thread_local JniThreadDetacher detacher(javaVm);
+  }
+  return env;
+}
+
+jobject SharedRuntime::memoryUsage(JNIEnv* env) {
+  if (!memoryUsageClass || !memoryUsageConstructor) {
+    return nullptr;
+  }
+
+  JSMemoryUsage jsMemoryUsage;
+  JS_ComputeMemoryUsage(jsRuntime, &jsMemoryUsage);
+
+  return env->NewObject(
+      memoryUsageClass,
+      memoryUsageConstructor,
+      jsMemoryUsage.malloc_count,
+      jsMemoryUsage.malloc_size,
+      jsMemoryUsage.malloc_limit,
+      jsMemoryUsage.memory_used_count,
+      jsMemoryUsage.memory_used_size,
+      jsMemoryUsage.atom_count,
+      jsMemoryUsage.atom_size,
+      jsMemoryUsage.str_count,
+      jsMemoryUsage.str_size,
+      jsMemoryUsage.obj_count,
+      jsMemoryUsage.obj_size,
+      jsMemoryUsage.prop_count,
+      jsMemoryUsage.prop_size,
+      jsMemoryUsage.shape_count,
+      jsMemoryUsage.shape_size,
+      jsMemoryUsage.js_func_count,
+      jsMemoryUsage.js_func_size,
+      jsMemoryUsage.js_func_code_size,
+      jsMemoryUsage.js_func_pc2line_count,
+      jsMemoryUsage.js_func_pc2line_size,
+      jsMemoryUsage.c_func_count,
+      jsMemoryUsage.array_count,
+      jsMemoryUsage.fast_array_count,
+      jsMemoryUsage.fast_array_elements,
+      jsMemoryUsage.binary_object_count,
+      jsMemoryUsage.binary_object_size
+  );
+}
+
+void SharedRuntime::setMemoryLimit(jlong limit) {
+  JS_SetMemoryLimit(jsRuntime, limit);
+}
+
+void SharedRuntime::setGcThreshold(jlong gcThreshold) {
+  JS_SetGCThreshold(jsRuntime, gcThreshold);
+}
+
+void SharedRuntime::setMaxStackSize(jlong stackSize) {
+  JS_SetMaxStackSize(jsRuntime, stackSize);
+}
+
+void SharedRuntime::gc() {
+  JS_RunGC(jsRuntime);
+}
+
+jint SharedRuntime::executePendingJobs(JNIEnv* env) {
+  JSContext* ctx = nullptr;
+  int executed = 0;
+  while (true) {
+    int ret = JS_ExecutePendingJob(jsRuntime, &ctx);
+    if (ret < 0) {
+      if (ctx) {
+        throwJsException(env, ctx);
+      }
+      return -1;
+    }
+    if (ret == 0) {
+      break;
+    }
+    executed++;
+  }
+  return executed;
+}
+
+void SharedRuntime::setInterruptHandler(JNIEnv* env, Context* owner, jobject newInterruptHandler) {
+  if (interruptHandler != nullptr) {
+    env->DeleteGlobalRef(interruptHandler);
+    interruptHandler = nullptr;
+  }
+  if (newInterruptHandler != nullptr) {
+    interruptHandler = env->NewGlobalRef(newInterruptHandler);
+    interruptOwner = owner;
+    JS_SetInterruptHandler(jsRuntime, &jsInterruptHandlerPoll, this);
+  } else {
+    interruptOwner = nullptr;
+    JS_SetInterruptHandler(jsRuntime, nullptr, nullptr);
+  }
+}
+
+void SharedRuntime::clearInterruptHandlerIfOwner(JNIEnv* env, Context* owner) {
+  if (interruptOwner == owner) {
+    setInterruptHandler(env, nullptr, nullptr);
+  }
+}
+
+int SharedRuntime::pollInterruptHandler() {
+  jobject handler = interruptHandler;
+  if (handler == nullptr) return 0;
+
+  JS_SetInterruptHandler(jsRuntime, nullptr, nullptr); // Suppress re-enter.
+  auto env = getEnv();
+  const jboolean halt = env->CallBooleanMethod(handler, interruptHandlerPoll);
+  if (interruptHandler != nullptr) {
+    JS_SetInterruptHandler(jsRuntime, &jsInterruptHandlerPoll, this); // Restore handler.
+  }
+  return halt;
+}
+
+jstring SharedRuntime::toJavaString(JNIEnv* env, JSContext* jsContext, const JSValueConst& value) const {
+  size_t utf8Length = 0;
+  const char* string = JS_ToCStringLen(jsContext, &utf8Length, value);
+  if (string == nullptr) {
+    return nullptr;
+  }
+  jstring result = jni_string_from_utf8_nul_terminated(env, string, utf8Length);
+  JS_FreeCString(jsContext, string);
+  return result;
+}
+
+void SharedRuntime::throwJsException(JNIEnv* env, JSContext* jsContext) const {
+  JSValue exceptionValue = JS_GetException(jsContext);
+
+  JSValue messageValue = JS_GetPropertyStr(jsContext, exceptionValue, "message");
+  JSValue stackValue = JS_GetPropertyStr(jsContext, exceptionValue, "stack");
+
+  // If the JS does a `throw 2;`, there won't be a message property.
+  jstring message = toJavaString(env, jsContext,
+                                 JS_IsUndefined(messageValue) ? exceptionValue : messageValue);
+  JS_FreeValue(jsContext, messageValue);
+
+  jstring stack = toJavaString(env, jsContext, stackValue);
+  JS_FreeValue(jsContext, stackValue);
+  JS_FreeValue(jsContext, exceptionValue);
+
+  jthrowable cause = static_cast<jthrowable>(JS_GetContextOpaque(jsContext));
+  JS_SetContextOpaque(jsContext, nullptr);
+
+  jobject exception;
+  if (cause) {
+    exception = env->NewLocalRef(cause);
+    env->DeleteGlobalRef(cause);
+
+    // Add the JavaScript stack to this exception.
+    env->CallStaticVoidMethod(quickJsExceptionClass, quickJsExceptionAddStack, exception, stack);
+  } else {
+    exception = env->NewObject(quickJsExceptionClass,
+                               quickJsExceptionConstructor,
+                               message,
+                               stack);
+  }
+
+  env->DeleteLocalRef(stack);
+  env->DeleteLocalRef(message);
+
+  env->Throw(static_cast<jthrowable>(exception));
+}
+
+// --- Context ---
+
+Context::Context(JNIEnv* env)
+    : sharedRuntime(new(std::nothrow) SharedRuntime(env)),
+      jsRuntime(sharedRuntime ? sharedRuntime->jsRuntime : nullptr),
+      jsContext(nullptr),
+      lengthAtom(JS_ATOM_NULL),
+      callAtom(JS_ATOM_NULL),
+      takeResultBuffersAtom(JS_ATOM_NULL),
+      disconnectAtom(JS_ATOM_NULL) {
+  initContext(env);
+}
+
+Context::Context(JNIEnv* env, SharedRuntime* runtime)
+    : sharedRuntime(runtime),
+      jsRuntime(runtime ? runtime->jsRuntime : nullptr),
+      jsContext(nullptr),
+      lengthAtom(JS_ATOM_NULL),
+      callAtom(JS_ATOM_NULL),
+      takeResultBuffersAtom(JS_ATOM_NULL),
+      disconnectAtom(JS_ATOM_NULL) {
+  if (sharedRuntime != nullptr) {
+    sharedRuntime->retain();
+  }
+  initContext(env);
+}
+
+void Context::initContext(JNIEnv* env) {
+  if (!sharedRuntime || !jsRuntime) {
+    return;
+  }
+  jsContext = JS_NewContextNoEval(jsRuntime);
+  if (!jsContext) {
+    return;
+  }
+  lengthAtom = JS_NewAtom(jsContext, "length");
+  callAtom = JS_NewAtom(jsContext, "call");
+  takeResultBuffersAtom = JS_NewAtom(jsContext, "takeResultBuffers");
+  disconnectAtom = JS_NewAtom(jsContext, "disconnect");
+
+  JS_AddGlobalThisGc(jsContext);
+
+  if (installFinalizationRegistry(jsContext, jsContext) < 0) {
+    throwJavaException(env, "java/lang/IllegalStateException",
+                       "Failed to install FinalizationRegistry");
+  }
+}
+
+Context::~Context() {
+  if (sharedRuntime != nullptr) {
+    auto env = sharedRuntime->getEnv();
+    sharedRuntime->clearInterruptHandlerIfOwner(env, this);
+    for (auto outbound : outboundCallChannels) {
+      outbound->detachContext();
+    }
+    outboundCallChannels.clear();
+    for (auto callChannel : callChannels) {
+      delete callChannel;
+    }
+    callChannels.clear();
+    for (auto refs : globalReferences) {
+      env->DeleteGlobalRef(refs.second);
+    }
+    globalReferences.clear();
+    if (jsContext != nullptr) {
+      jthrowable pendingCause = static_cast<jthrowable>(JS_GetContextOpaque(jsContext));
+      if (pendingCause != nullptr) {
+        JS_SetContextOpaque(jsContext, nullptr);
+        env->DeleteGlobalRef(pendingCause);
+      }
+      detachFinalizationRegistry(jsContext);
+      JS_FreeAtom(jsContext, lengthAtom);
+      JS_FreeAtom(jsContext, callAtom);
+      JS_FreeAtom(jsContext, takeResultBuffersAtom);
+      JS_FreeAtom(jsContext, disconnectAtom);
+      JS_FreeContext(jsContext);
+      jsContext = nullptr;
+    }
+    sharedRuntime->release();
+    sharedRuntime = nullptr;
+  }
+}
+
+void Context::onOutboundCallChannelDestroyed(OutboundCallChannel* channel) {
+  auto it = std::find(outboundCallChannels.begin(), outboundCallChannels.end(), channel);
+  if (it != outboundCallChannels.end()) {
+    outboundCallChannels.erase(it);
+  }
 }
 
 jobject Context::execute(JNIEnv* env, jbyteArray byteCode) {
@@ -160,24 +502,51 @@ jobject Context::execute(JNIEnv* env, jbyteArray byteCode) {
   return result;
 }
 
+jobject Context::evaluate(JNIEnv* env, jstring source, jstring file) {
+  ScopedUtf8String sourceUtf8(env, source);
+  if (!sourceUtf8.ok()) {
+    return nullptr;
+  }
+  ScopedUtf8String fileUtf8(env, file);
+  if (!fileUtf8.ok()) {
+    return nullptr;
+  }
+
+  auto val = JS_Eval(jsContext, sourceUtf8.data, sourceUtf8.length, fileUtf8.data,
+                     JS_EVAL_FLAG_STRICT);
+  jobject result;
+  if (!JS_IsException(val)) {
+    result = toJavaObject(env, val, false);
+  } else {
+    result = nullptr;
+    throwJsException(env, val);
+  }
+  JS_FreeValue(jsContext, val);
+  return result;
+}
+
 jbyteArray Context::compile(JNIEnv* env, jstring source, jstring file) {
-  const auto sourceCode = env->GetStringUTFChars(source, 0);
-  const auto fileName = env->GetStringUTFChars(file, 0);
+  ScopedUtf8String sourceUtf8(env, source);
+  if (!sourceUtf8.ok()) {
+    return nullptr;
+  }
+  ScopedUtf8String fileUtf8(env, file);
+  if (!fileUtf8.ok()) {
+    return nullptr;
+  }
 
-  auto compiled = JS_Eval(jsContextForCompiling, sourceCode, strlen(sourceCode), fileName, JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_STRICT);
-
-  env->ReleaseStringUTFChars(file, fileName);
-  env->ReleaseStringUTFChars(source, sourceCode);
+  auto compiled = JS_Eval(jsContext, sourceUtf8.data, sourceUtf8.length, fileUtf8.data,
+                          JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_STRICT);
 
   if (JS_IsException(compiled)) {
-    // TODO: figure out how to get the failing line number into the exception.
     throwJsException(env, compiled);
-    JS_FreeValue(jsContextForCompiling, compiled);
+    JS_FreeValue(jsContext, compiled);
     return nullptr;
   }
 
   size_t bufferLength = 0;
-  auto buffer = JS_WriteObject(jsContextForCompiling, &bufferLength, compiled, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_REFERENCE);
+  auto buffer = JS_WriteObject(jsContext, &bufferLength, compiled,
+                               JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_REFERENCE);
 
   auto result = buffer && bufferLength > 0 ? env->NewByteArray(bufferLength) : nullptr;
   if (result) {
@@ -186,105 +555,42 @@ jbyteArray Context::compile(JNIEnv* env, jstring source, jstring file) {
     throwJsException(env, compiled);
   }
 
-  JS_FreeValue(jsContextForCompiling, compiled);
-  js_free(jsContextForCompiling, buffer);
+  JS_FreeValue(jsContext, compiled);
+  js_free(jsContext, buffer);
 
   return result;
 }
 
 void Context::setInterruptHandler(JNIEnv* env, jobject newInterruptHandler) {
-  jobject oldInterruptHandler = interruptHandler;
-  if (oldInterruptHandler != nullptr) {
-    env->DeleteGlobalRef(oldInterruptHandler);
-  }
-  interruptHandler = env->NewGlobalRef(newInterruptHandler);
+  sharedRuntime->setInterruptHandler(env, this, newInterruptHandler);
 }
 
 jobject Context::memoryUsage(JNIEnv* env) {
-  auto memoryUsageClass = env->FindClass("app/cash/zipline/MemoryUsage");
-  if (!memoryUsageClass) {
-    // Should be impossible. If R8 removed the type then this function can never be invoked.
-    return nullptr;
-  }
-
-  auto memoryUsageConstructor = env->GetMethodID(memoryUsageClass, "<init>", "(JJJJJJJJJJJJJJJJJJJJJJJJJJ)V");
-  if (!memoryUsageConstructor) {
-    // Should be impossible. If R8 removed the type then this function can never be invoked.
-    return nullptr;
-  }
-
-  JSMemoryUsage jsMemoryUsage;
-  JS_ComputeMemoryUsage(jsRuntime, &jsMemoryUsage);
-
-  return static_cast<jstring>(env->NewObject(
-    memoryUsageClass,
-    memoryUsageConstructor,
-    jsMemoryUsage.malloc_count,
-    jsMemoryUsage.malloc_size,
-    jsMemoryUsage.malloc_limit,
-    jsMemoryUsage.memory_used_count,
-    jsMemoryUsage.memory_used_size,
-    jsMemoryUsage.atom_count,
-    jsMemoryUsage.atom_size,
-    jsMemoryUsage.str_count,
-    jsMemoryUsage.str_size,
-    jsMemoryUsage.obj_count,
-    jsMemoryUsage.obj_size,
-    jsMemoryUsage.prop_count,
-    jsMemoryUsage.prop_size,
-    jsMemoryUsage.shape_count,
-    jsMemoryUsage.shape_size,
-    jsMemoryUsage.js_func_count,
-    jsMemoryUsage.js_func_size,
-    jsMemoryUsage.js_func_code_size,
-    jsMemoryUsage.js_func_pc2line_count,
-    jsMemoryUsage.js_func_pc2line_size,
-    jsMemoryUsage.c_func_count,
-    jsMemoryUsage.array_count,
-    jsMemoryUsage.fast_array_count,
-    jsMemoryUsage.fast_array_elements,
-    jsMemoryUsage.binary_object_count,
-    jsMemoryUsage.binary_object_size
-  ));
+  return sharedRuntime->memoryUsage(env);
 }
 
 void Context::setMemoryLimit(JNIEnv* env, jlong limit) {
-  JS_SetMemoryLimit(jsRuntime, limit);
+  (void)env;
+  sharedRuntime->setMemoryLimit(limit);
 }
 
 void Context::setGcThreshold(JNIEnv* env, jlong gcThreshold) {
-  JS_SetGCThreshold(jsRuntime, gcThreshold);
+  (void)env;
+  sharedRuntime->setGcThreshold(gcThreshold);
 }
 
 void Context::setMaxStackSize(JNIEnv* env, jlong stackSize) {
-  JS_SetMaxStackSize(jsRuntime, stackSize);
+  (void)env;
+  sharedRuntime->setMaxStackSize(stackSize);
 }
 
 void Context::gc(JNIEnv* env) {
-  JS_RunGC(jsRuntime);
+  (void)env;
+  sharedRuntime->gc();
 }
 
 jint Context::executePendingJobs(JNIEnv* env) {
-  JSContext* ctx;
-  int executed = 0;
-  while (true) {
-    int ret = JS_ExecutePendingJob(jsRuntime, &ctx);
-    if (ret < 0) {
-      // Error occurred while executing job
-      if (ctx) {
-        JSValue exception = JS_GetException(ctx);
-        throwJsException(env, exception);
-        JS_FreeValue(ctx, exception);
-      }
-      return -1;
-    }
-    if (ret == 0) {
-      // No more jobs
-      break;
-    }
-    executed++;
-  }
-  return executed;
+  return sharedRuntime->executePendingJobs(env);
 }
 
 InboundCallChannel* Context::getInboundCallChannel(JNIEnv* env, jstring name) {
@@ -327,26 +633,31 @@ void Context::setOutboundCallChannel(JNIEnv* env, jstring name, jobject callChan
 
   const auto objName = JS_NewAtom(jsContext, nameStr);
   if (!JS_HasProperty(jsContext, global, objName)) {
-    if (outboundCallChannelClassId == 0) {
-      JS_NewClassID(&outboundCallChannelClassId);
+    JSClassID classId = OutboundCallChannel::classId();
+    bool registered = JS_IsRegisteredClass(jsRuntime, classId) != 0;
+    if (!registered) {
       JSClassDef classDef;
       memset(&classDef, 0, sizeof(JSClassDef));
       classDef.class_name = "OutboundCallChannel";
       classDef.finalizer = jsFinalizeOutboundCallChannel;
-      if (JS_NewClass(jsRuntime, outboundCallChannelClassId, &classDef) < 0) {
-        outboundCallChannelClassId = 0;
+      if (JS_NewClass(jsRuntime, classId, &classDef) < 0) {
         throwJavaException(env, "java/lang/NullPointerException",
                            "Failed to allocate JavaScript OutboundCallChannel class");
+      } else {
+        registered = true;
       }
     }
-    if (outboundCallChannelClassId != 0) {
-      auto jsOutboundCallChannel = JS_NewObjectClass(jsContext, outboundCallChannelClassId);
+    if (registered) {
+      auto jsOutboundCallChannel = JS_NewObjectClass(jsContext, classId);
       if (JS_IsException(jsOutboundCallChannel) || JS_SetProperty(jsContext, global, objName, jsOutboundCallChannel) <= 0) {
         throwJsException(env, jsOutboundCallChannel);
       } else {
-        std::unique_ptr<OutboundCallChannel> javaObject(new OutboundCallChannel(this, env, nameStr, callChannel, jsOutboundCallChannel));
+        std::unique_ptr<OutboundCallChannel> javaObject(
+            new OutboundCallChannel(this, env, nameStr, callChannel, jsOutboundCallChannel));
         if (!env->ExceptionCheck()) {
-          JS_SetOpaque(jsOutboundCallChannel, javaObject.release());
+          OutboundCallChannel* raw = javaObject.release();
+          outboundCallChannels.push_back(raw);
+          JS_SetOpaque(jsOutboundCallChannel, raw);
         }
       }
     }
@@ -377,21 +688,21 @@ Context::toJavaObject(JNIEnv* env, const JSValueConst& value, bool throwOnUnsupp
     case JS_TAG_BOOL: {
       jvalue v;
       v.z = static_cast<jboolean>(JS_VALUE_GET_BOOL(value));
-      result = env->CallStaticObjectMethodA(booleanClass, booleanValueOf, &v);
+      result = env->CallStaticObjectMethodA(sharedRuntime->booleanClass, sharedRuntime->booleanValueOf, &v);
       break;
     }
 
     case JS_TAG_INT: {
       jvalue v;
-      v.j = static_cast<jint>(JS_VALUE_GET_INT(value));
-      result = env->CallStaticObjectMethodA(integerClass, integerValueOf, &v);
+      v.i = static_cast<jint>(JS_VALUE_GET_INT(value));
+      result = env->CallStaticObjectMethodA(sharedRuntime->integerClass, sharedRuntime->integerValueOf, &v);
       break;
     }
 
     case JS_TAG_FLOAT64: {
       jvalue v;
       v.d = static_cast<jdouble>(JS_VALUE_GET_FLOAT64(value));
-      result = env->CallStaticObjectMethodA(doubleClass, doubleValueOf, &v);
+      result = env->CallStaticObjectMethodA(sharedRuntime->doubleClass, sharedRuntime->doubleValueOf, &v);
       break;
     }
 
@@ -402,16 +713,19 @@ Context::toJavaObject(JNIEnv* env, const JSValueConst& value, bool throwOnUnsupp
 
     case JS_TAG_OBJECT:
       if (JS_IsArray(jsContext, value)) {
-        auto arrayLengthProperty = JS_GetPropertyStr(jsContext, value, "length");
+        auto arrayLengthProperty = JS_GetProperty(jsContext, value, lengthAtom);
         const auto arrayLength = JS_VALUE_GET_INT(arrayLengthProperty);
         JS_FreeValue(jsContext, arrayLengthProperty);
 
-        result = env->NewObjectArray(arrayLength, objectClass, nullptr);
+        result = env->NewObjectArray(arrayLength, sharedRuntime->objectClass, nullptr);
         for (int i = 0; i < arrayLength && !env->ExceptionCheck(); i++) {
           auto element = JS_GetPropertyUint32(jsContext, value, i);
           auto javaElement = toJavaObject(env, element);
           if (!env->ExceptionCheck()) {
             env->SetObjectArrayElement(static_cast<jobjectArray>(result), i, javaElement);
+          }
+          if (javaElement != nullptr) {
+            env->DeleteLocalRef(javaElement);
           }
           JS_FreeValue(jsContext, element);
         }
@@ -431,46 +745,8 @@ Context::toJavaObject(JNIEnv* env, const JSValueConst& value, bool throwOnUnsupp
 }
 
 void Context::throwJsException(JNIEnv* env, const JSValue& value) const {
-  JSValue exceptionValue = JS_GetException(jsContext);
-
-  JSValue messageValue = JS_GetPropertyStr(jsContext, exceptionValue, "message");
-  JSValue stackValue = JS_GetPropertyStr(jsContext, exceptionValue, "stack");
-
-  // If the JS does a `throw 2;`, there won't be a message property.
-  jstring message = toJavaString(env,
-                                 JS_IsUndefined(messageValue) ? exceptionValue : messageValue);
-  JS_FreeValue(jsContext, messageValue);
-
-  jstring stack = toJavaString(env, stackValue);
-  JS_FreeValue(jsContext, stackValue);
-  JS_FreeValue(jsContext, exceptionValue);
-
-  jthrowable cause = static_cast<jthrowable>(JS_GetContextOpaque(jsContext));
-  JS_SetContextOpaque(jsContext, nullptr);
-
-  jobject exception;
-  if (cause) {
-    exception = env->NewLocalRef(cause);
-    env->DeleteGlobalRef(cause);
-
-    // add the JavaScript stack to this exception.
-    const jmethodID addJavaScriptStack =
-        env->GetStaticMethodID(quickJsExceptionClass,
-                               "addJavaScriptStack",
-                               "(Ljava/lang/Throwable;Ljava/lang/String;)V");
-    env->CallStaticVoidMethod(quickJsExceptionClass, addJavaScriptStack, exception,
-                              stack);
-  } else {
-    exception = env->NewObject(quickJsExceptionClass,
-                               quickJsExceptionConstructor,
-                               message,
-                               stack);
-  }
-
-  env->DeleteLocalRef(stack);
-  env->DeleteLocalRef(message);
-
-  env->Throw(static_cast<jthrowable>(exception));
+  (void)value;
+  sharedRuntime->throwJsException(env, jsContext);
 }
 
 JSValue Context::throwJavaExceptionFromJs(JNIEnv* env) const {
@@ -483,30 +759,9 @@ JSValue Context::throwJavaExceptionFromJs(JNIEnv* env) const {
 }
 
 JNIEnv* Context::getEnv() const {
-  JNIEnv* env = nullptr;
-  javaVm->GetEnv(reinterpret_cast<void**>(&env), jniVersion);
-  if (env) {
-    return env;
-  }
-
-  javaVm->AttachCurrentThread(
-#ifdef __ANDROID__
-      &env,
-#else
-      reinterpret_cast<void**>(&env),
-#endif
-      nullptr);
-  if (env) {
-    thread_local JniThreadDetacher detacher(javaVm);
-  }
-  return env;
+  return sharedRuntime->getEnv();
 }
 
-/*
- * Converts `string` to UTF-8/WTF-8 using SIMD-accelerated JNI UTF-16 conversion
- * (ported from dokar3/quickjs-kt v1.1.2). Avoids Java byte[] allocations, JNI upcalls,
- * and GetStringUTFChars() modified-UTF-8 bugs.
- */
 std::string Context::toCppString(JNIEnv* env, jstring string) const {
   JniUtf8String utf8 = {nullptr, 0};
   if (!jni_string_to_utf8(env, string, &utf8)) {
@@ -556,13 +811,14 @@ JSValue Context::toJsInt8ArrayArray(JNIEnv* env, jobjectArray buffers) const {
 
 jobjectArray Context::toJavaByteArrayArray(JNIEnv* env, const JSValueConst& value) const {
   uint32_t count = 0;
-  JSValue lengthValue = JS_GetPropertyStr(jsContext, value, "length");
+  JSValue lengthValue = JS_GetProperty(jsContext, value, lengthAtom);
   if (!JS_IsUndefined(lengthValue)) {
     JS_ToUint32(jsContext, &count, lengthValue);
   }
   JS_FreeValue(jsContext, lengthValue);
 
-  jobjectArray result = env->NewObjectArray(static_cast<jsize>(count), byteArrayClass, nullptr);
+  jobjectArray result = env->NewObjectArray(
+      static_cast<jsize>(count), sharedRuntime->byteArrayClass, nullptr);
 
   for (uint32_t i = 0; i < count; i++) {
     JSValue element = JS_GetPropertyUint32(jsContext, value, i);
@@ -608,48 +864,13 @@ JSValue Context::toJsString(JNIEnv* env, jstring javaString) const {
   if (javaString == nullptr) {
     return JS_NULL;
   }
-  const jsize utf16Length = env->GetStringLength(javaString);
-  if (utf16Length == 0) {
-    return JS_NewStringLen(this->jsContext, "", 0);
-  }
-  const jsize mutf8Length = env->GetStringUTFLength(javaString);
-  if (mutf8Length == utf16Length) {
-    // Holds iff every UTF-16 code unit is in 0x0001..0x007F (Modified UTF-8 === Standard UTF-8).
-    // Avoids UTF-16 expansion of Compact Latin-1 Java strings on ART and HotSpot.
-    if (utf16Length <= 4096) {
-      char stackBuf[4096 + 1];
-      env->GetStringUTFRegion(javaString, 0, utf16Length, stackBuf);
-      return JS_NewStringLen(this->jsContext, stackBuf, static_cast<size_t>(utf16Length));
-    }
-    const char* chars = env->GetStringUTFChars(javaString, nullptr);
-    if (chars == nullptr) {
-      return JS_EXCEPTION;
-    }
-    JSValue result = JS_NewStringLen(this->jsContext, chars, static_cast<size_t>(utf16Length));
-    env->ReleaseStringUTFChars(javaString, chars);
-    return result;
-  }
-  JniUtf8String utf8 = {nullptr, 0};
-  if (!jni_string_to_utf8(env, javaString, &utf8)) {
+  ScopedUtf8String utf8(env, javaString);
+  if (!utf8.ok()) {
     return JS_EXCEPTION;
   }
-  JSValue result = JS_NewStringLen(this->jsContext, utf8.data, utf8.length);
-  jni_utf8_string_release(&utf8);
-  return result;
+  return JS_NewStringLen(this->jsContext, utf8.data, utf8.length);
 }
 
-/*
- * Converts `value` to a Java string via SIMD-accelerated UTF-8/WTF-8 -> UTF-16 decoding,
- * with a SIMD non-NUL ASCII fast path straight to NewStringUTF (avoiding UTF-16 widening
- * and re-compression on ART and HotSpot Compact Strings).
- */
 jstring Context::toJavaString(JNIEnv* env, const JSValueConst& value) const {
-  size_t utf8Length = 0;
-  const char* string = JS_ToCStringLen(jsContext, &utf8Length, value);
-  if (string == nullptr) {
-    return nullptr;
-  }
-  jstring result = jni_string_from_utf8_nul_terminated(env, string, utf8Length);
-  JS_FreeCString(jsContext, string);
-  return result;
+  return sharedRuntime->toJavaString(env, jsContext, value);
 }

@@ -14,13 +14,24 @@
  * limitations under the License.
  */
 #include <assert.h>
+#include <mutex>
 #include "OutboundCallChannel.h"
 #include "Context.h"
 #include "ExceptionThrowers.h"
 
+JSClassID OutboundCallChannel::classId() {
+  static JSClassID id = 0;
+  static std::once_flag once;
+  std::call_once(once, []() {
+    JS_NewClassID(&id);
+  });
+  return id;
+}
+
 OutboundCallChannel::OutboundCallChannel(Context* c, JNIEnv* env, const char* name, jobject object,
                                          JSValueConst jsOutboundCallChannel)
-    : context(c),
+    : runtime(c->sharedRuntime),
+      context(c),
       name(name),
       javaThis(env->NewGlobalRef(object)),
       callChannelClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("app/cash/zipline/internal/bridge/CallChannel")))),
@@ -36,19 +47,24 @@ OutboundCallChannel::OutboundCallChannel(Context* c, JNIEnv* env, const char* na
 }
 
 OutboundCallChannel::~OutboundCallChannel() {
-  context->getEnv()->DeleteGlobalRef(javaThis);
-  context->getEnv()->DeleteGlobalRef(callChannelClass);
+  if (context != nullptr) {
+    context->onOutboundCallChannelDestroyed(this);
+  }
+  auto env = runtime->getEnv();
+  env->DeleteGlobalRef(javaThis);
+  env->DeleteGlobalRef(callChannelClass);
 }
 
 JSValue
 OutboundCallChannel::call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  auto context = reinterpret_cast<const Context*>(JS_GetRuntimeOpaque(JS_GetRuntime(ctx)));
-  if (!context) {
-    return JS_ThrowReferenceError(ctx, "QuickJs closed");
-  }
-  auto channel = reinterpret_cast<const OutboundCallChannel*>(JS_GetOpaque(this_val, context->outboundCallChannelClassId));
+  auto channel = reinterpret_cast<const OutboundCallChannel*>(
+      JS_GetOpaque(this_val, OutboundCallChannel::classId()));
   if (!channel) {
     return JS_ThrowReferenceError(ctx, "Not an OutboundCallChannel");
+  }
+  auto context = channel->context;
+  if (!context) {
+    return JS_ThrowReferenceError(ctx, "QuickJs closed");
   }
 
   // argc is what the caller passed; QuickJS pads argv with undefined up to the declared arity, so
@@ -82,13 +98,14 @@ OutboundCallChannel::call(JSContext* ctx, JSValueConst this_val, int argc, JSVal
 JSValue
 OutboundCallChannel::takeResultBuffers(JSContext* ctx, JSValueConst this_val, int argc,
                                        JSValueConst* argv) {
-  auto context = reinterpret_cast<const Context*>(JS_GetRuntimeOpaque(JS_GetRuntime(ctx)));
-  if (!context) {
-    return JS_ThrowReferenceError(ctx, "QuickJs closed");
-  }
-  auto channel = reinterpret_cast<const OutboundCallChannel*>(JS_GetOpaque(this_val, context->outboundCallChannelClassId));
+  auto channel = reinterpret_cast<const OutboundCallChannel*>(
+      JS_GetOpaque(this_val, OutboundCallChannel::classId()));
   if (!channel) {
     return JS_ThrowReferenceError(ctx, "Not an OutboundCallChannel");
+  }
+  auto context = channel->context;
+  if (!context) {
+    return JS_ThrowReferenceError(ctx, "QuickJs closed");
   }
 
   auto env = context->getEnv();
@@ -107,13 +124,14 @@ OutboundCallChannel::takeResultBuffers(JSContext* ctx, JSValueConst this_val, in
 
 JSValue
 OutboundCallChannel::disconnect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  auto context = reinterpret_cast<const Context*>(JS_GetRuntimeOpaque(JS_GetRuntime(ctx)));
-  if (!context) {
-    return JS_ThrowReferenceError(ctx, "QuickJs closed");
-  }
-  auto channel = reinterpret_cast<const OutboundCallChannel*>(JS_GetOpaque(this_val, context->outboundCallChannelClassId));
+  auto channel = reinterpret_cast<const OutboundCallChannel*>(
+      JS_GetOpaque(this_val, OutboundCallChannel::classId()));
   if (!channel) {
     return JS_ThrowReferenceError(ctx, "Not an OutboundCallChannel");
+  }
+  auto context = channel->context;
+  if (!context) {
+    return JS_ThrowReferenceError(ctx, "QuickJs closed");
   }
 
   assert(argc == 1);

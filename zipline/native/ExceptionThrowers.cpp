@@ -31,8 +31,8 @@ void throwJsExceptionFmt(JNIEnv *env, const Context *context, const char *fmt, .
   va_start (args, fmt);
   vsnprintf(msg, sizeof(msg), fmt, args);
   va_end (args);
-  jobject exception = env->NewObject(context->quickJsExceptionClass,
-                                     context->quickJsExceptionConstructor,
+  jobject exception = env->NewObject(context->sharedRuntime->quickJsExceptionClass,
+                                     context->sharedRuntime->quickJsExceptionConstructor,
                                      env->NewStringUTF(msg),
                                      NULL);
   env->Throw(static_cast<jthrowable>(exception));
