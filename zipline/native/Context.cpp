@@ -23,6 +23,7 @@
 #include "common/context-no-eval.h"
 #include "common/finalization-registry.h"
 #include "common/global-gc.h"
+#include "jni_string_util.h"
 #include "quickjs/quickjs.h"
 
 /**
@@ -79,15 +80,12 @@ Context::Context(JNIEnv* env)
       integerClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Integer")))),
       doubleClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Double")))),
       objectClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/Object")))),
-      stringClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("java/lang/String")))),
-      stringUtf8(static_cast<jstring>(env->NewGlobalRef(env->NewStringUTF("UTF-8")))),
+      byteArrayClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("[B")))),
       quickJsExceptionClass(static_cast<jclass>(env->NewGlobalRef(
           env->FindClass("app/cash/zipline/QuickJsException")))),
       booleanValueOf(env->GetStaticMethodID(booleanClass, "valueOf", "(Z)Ljava/lang/Boolean;")),
       integerValueOf(env->GetStaticMethodID(integerClass, "valueOf", "(I)Ljava/lang/Integer;")),
       doubleValueOf(env->GetStaticMethodID(doubleClass, "valueOf", "(D)Ljava/lang/Double;")),
-      stringGetBytes(env->GetMethodID(stringClass, "getBytes", "(Ljava/lang/String;)[B")),
-      stringConstructor(env->GetMethodID(stringClass, "<init>", "([BLjava/lang/String;)V")),
       quickJsExceptionConstructor(env->GetMethodID(quickJsExceptionClass, "<init>",
                                                    "(Ljava/lang/String;Ljava/lang/String;)V")),
       interruptHandlerClass(static_cast<jclass>(env->NewGlobalRef(env->FindClass("app/cash/zipline/InterruptHandler")))),
@@ -118,8 +116,7 @@ Context::~Context() {
   }
   env->DeleteGlobalRef(interruptHandlerClass);
   env->DeleteGlobalRef(quickJsExceptionClass);
-  env->DeleteGlobalRef(stringUtf8);
-  env->DeleteGlobalRef(stringClass);
+  env->DeleteGlobalRef(byteArrayClass);
   env->DeleteGlobalRef(objectClass);
   env->DeleteGlobalRef(doubleClass);
   env->DeleteGlobalRef(integerClass);
@@ -506,16 +503,17 @@ JNIEnv* Context::getEnv() const {
 }
 
 /*
- * Converts `string` to UTF-8. Prefer this over `GetStringUTFChars()` for any string that might
- * contain non-ASCII characters because that function returns modified UTF-8.
+ * Converts `string` to UTF-8/WTF-8 using SIMD-accelerated JNI UTF-16 conversion
+ * (ported from dokar3/quickjs-kt v1.1.2). Avoids Java byte[] allocations, JNI upcalls,
+ * and GetStringUTFChars() modified-UTF-8 bugs.
  */
 std::string Context::toCppString(JNIEnv* env, jstring string) const {
-  const jbyteArray utf8BytesObject = static_cast<jbyteArray>(env->CallObjectMethod(string, stringGetBytes, stringUtf8));
-  size_t utf8Length = env->GetArrayLength(utf8BytesObject);
-  jbyte* utf8Bytes = env->GetByteArrayElements(utf8BytesObject, NULL);
-  std::string result = std::string(reinterpret_cast<char*>(utf8Bytes), utf8Length);
-  env->ReleaseByteArrayElements(utf8BytesObject, utf8Bytes, JNI_ABORT);
-  env->DeleteLocalRef(utf8BytesObject);
+  JniUtf8String utf8 = {nullptr, 0};
+  if (!jni_string_to_utf8(env, string, &utf8)) {
+    return std::string();
+  }
+  std::string result(utf8.data, utf8.length);
+  jni_utf8_string_release(&utf8);
   return result;
 }
 
@@ -564,7 +562,6 @@ jobjectArray Context::toJavaByteArrayArray(JNIEnv* env, const JSValueConst& valu
   }
   JS_FreeValue(jsContext, lengthValue);
 
-  jclass byteArrayClass = env->FindClass("[B");
   jobjectArray result = env->NewObjectArray(static_cast<jsize>(count), byteArrayClass, nullptr);
 
   for (uint32_t i = 0; i < count; i++) {
@@ -608,23 +605,51 @@ jobjectArray Context::toJavaByteArrayArray(JNIEnv* env, const JSValueConst& valu
 }
 
 JSValue Context::toJsString(JNIEnv* env, jstring javaString) const {
-  std::string cppString = this->toCppString(env, javaString);
-  return JS_NewString(this->jsContext, cppString.c_str());
+  if (javaString == nullptr) {
+    return JS_NULL;
+  }
+  const jsize utf16Length = env->GetStringLength(javaString);
+  if (utf16Length == 0) {
+    return JS_NewStringLen(this->jsContext, "", 0);
+  }
+  const jsize mutf8Length = env->GetStringUTFLength(javaString);
+  if (mutf8Length == utf16Length) {
+    // Holds iff every UTF-16 code unit is in 0x0001..0x007F (Modified UTF-8 === Standard UTF-8).
+    // Avoids UTF-16 expansion of Compact Latin-1 Java strings on ART and HotSpot.
+    if (utf16Length <= 4096) {
+      char stackBuf[4096 + 1];
+      env->GetStringUTFRegion(javaString, 0, utf16Length, stackBuf);
+      return JS_NewStringLen(this->jsContext, stackBuf, static_cast<size_t>(utf16Length));
+    }
+    const char* chars = env->GetStringUTFChars(javaString, nullptr);
+    if (chars == nullptr) {
+      return JS_EXCEPTION;
+    }
+    JSValue result = JS_NewStringLen(this->jsContext, chars, static_cast<size_t>(utf16Length));
+    env->ReleaseStringUTFChars(javaString, chars);
+    return result;
+  }
+  JniUtf8String utf8 = {nullptr, 0};
+  if (!jni_string_to_utf8(env, javaString, &utf8)) {
+    return JS_EXCEPTION;
+  }
+  JSValue result = JS_NewStringLen(this->jsContext, utf8.data, utf8.length);
+  jni_utf8_string_release(&utf8);
+  return result;
 }
 
 /*
- * Converts `value` to a Java string. Prefer this over `NewStringUTF()` for any string that might
- * contain non-ASCII characters because that function expects modified UTF-8.
+ * Converts `value` to a Java string via SIMD-accelerated UTF-8/WTF-8 -> UTF-16 decoding,
+ * with a SIMD non-NUL ASCII fast path straight to NewStringUTF (avoiding UTF-16 widening
+ * and re-compression on ART and HotSpot Compact Strings).
  */
 jstring Context::toJavaString(JNIEnv* env, const JSValueConst& value) const {
-  const char* string = JS_ToCString(jsContext, value);
-  size_t utf8Length = strlen(string);
-  jbyteArray utf8BytesObject = env->NewByteArray(utf8Length);
-  jbyte* utf8Bytes = env->GetByteArrayElements(utf8BytesObject, NULL);
-  std::copy(string, string + utf8Length, utf8Bytes);
-  env->ReleaseByteArrayElements(utf8BytesObject, utf8Bytes, JNI_COMMIT);
+  size_t utf8Length = 0;
+  const char* string = JS_ToCStringLen(jsContext, &utf8Length, value);
+  if (string == nullptr) {
+    return nullptr;
+  }
+  jstring result = jni_string_from_utf8_nul_terminated(env, string, utf8Length);
   JS_FreeCString(jsContext, string);
-  jstring result = static_cast<jstring>(env->NewObject(stringClass, stringConstructor, utf8BytesObject, stringUtf8));
-  env->DeleteLocalRef(utf8BytesObject);
   return result;
 }

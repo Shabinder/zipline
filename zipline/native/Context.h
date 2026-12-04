@@ -85,15 +85,12 @@ public:
   jclass integerClass;
   jclass doubleClass;
   jclass objectClass;
-  jclass stringClass;
+  jclass byteArrayClass;
   jclass memoryUsageClass;
-  jstring stringUtf8;
   jclass quickJsExceptionClass;
   jmethodID booleanValueOf;
   jmethodID integerValueOf;
   jmethodID doubleValueOf;
-  jmethodID stringGetBytes;
-  jmethodID stringConstructor;
   jmethodID memoryUsageConstructor;
   jmethodID quickJsExceptionConstructor;
   jclass interruptHandlerClass;
